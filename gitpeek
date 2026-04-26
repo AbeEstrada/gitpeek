@@ -1,15 +1,9 @@
 #!/usr/bin/env bash
-# gitpeek — a tiny lazygit-inspired diff viewer, pure bash + git only.
-#
-# Controls (all plain ASCII — no PgUp/PgDn or Fn-keys required):
-#   j / k                    — move between changed files
-#   g / G                    — first / last file
-#   r                        — refresh file list
-#   q   or   Esc             — quit
+# gitpeek — a tiny lazygit inspired diff viewer, pure bash + git only.
 
 set -u
 
-# ── terminal escapes ────────────────────────────────────────────────────────
+# terminal escapes
 ESC=$'\033' ; CSI="${ESC}["
 C_RESET="${CSI}0m"  ; C_BOLD="${CSI}1m"  ; C_BOLD_OFF="${CSI}22m"  ; C_DIM="${CSI}2m"  ; C_REV="${CSI}7m"
 C_RED="${CSI}31m"   ; C_GREEN="${CSI}32m" ; C_YEL="${CSI}33m"
@@ -40,7 +34,7 @@ printf '%s?25l'   "$CSI"       # hide cursor
 REDRAW=1
 trap 'REDRAW=1' WINCH          # redraw on terminal resize
 
-# ── state ───────────────────────────────────────────────────────────────────
+# state
 selected=0
 scroll=0
 files=()
@@ -117,7 +111,7 @@ colorize() {
     esac
 }
 
-# ── drawing ─────────────────────────────────────────────────────────────────
+# drawing
 draw() {
     local rows cols
     rows=$(tput lines) ; cols=$(tput cols)
@@ -142,7 +136,7 @@ draw() {
     branch=$(git branch --show-current 2>/dev/null)
     [[ -z "$branch" ]] && branch="$(git rev-parse --short HEAD 2>/dev/null) (detached)"
 
-    # ── panel headers ──
+    # panel headers
     local left_title=" Branch: $branch "
     (( ${#left_title} > left_w )) && left_title="${left_title:0:left_w}"
     printf '%s1;1H%s%s%-*s%s' "$CSI" "$C_BG_BLUE" "$C_BOLD" "$left_w" "$left_title" "$C_RESET"
@@ -153,13 +147,13 @@ draw() {
     (( ${#right_title} > right_w )) && right_title="${right_title:0:right_w}"
     printf '%s1;%dH%s%s%-*s%s' "$CSI" "$right_col" "$C_BG_BLUE" "$C_BOLD" "$right_w" "$right_title" "$C_RESET"
 
-    # ── vertical divider ──
+    # vertical divider
     local r
     for ((r=2; r<=rows-1; r++)); do
         printf '%s%d;%dH%s│%s' "$CSI" "$r" $(( left_w + 1 )) "$C_GREY" "$C_RESET"
     done
 
-    # ── left panel: file list ──
+    # left panel: file list
     local list_h=$(( rows - 2 ))
     local start=0
     (( selected >= list_h )) && start=$(( selected - list_h + 1 ))
@@ -197,7 +191,7 @@ draw() {
         fi
     done
 
-    # ── right panel: diff body ──
+    # right panel: diff body
     (( diff_cache_for != selected )) && rebuild_diff_cache
     local right_h=$(( rows - 2 ))
     local total=${#diff_cache[@]}
@@ -220,15 +214,15 @@ draw() {
         printf '%sK' "$CSI"
     done
 
-    # ── bottom status bar ──
+    # bottom status bar
     printf '%s%d;1H' "$CSI" "$rows"
     local nfiles=${#files[@]}
-    local footer=" jk file · JK diff · g/G top/bot · r refresh · q quit · $((selected+1))/$nfiles "
+    local footer=" jk file · JK diff · g/G top/bottom · r refresh · q quit · $((selected+1))/$nfiles "
     (( ${#footer} > cols )) && footer="${footer:0:cols}"
     printf '%s%s%-*s%s' "$C_BG_BLUE" "$C_BOLD" "$cols" "$footer" "$C_RESET"
 }
 
-# ── key handling ────────────────────────────────────────────────────────────
+# key handling
 # bash 3.2 doesn't accept fractional `read -t` timeouts, so we steer the
 # terminal driver instead: after an ESC byte we flip stdin into non-blocking
 # mode with a 100ms timeout (stty VMIN=0 VTIME=1), slurp the rest of the
@@ -246,7 +240,7 @@ read_key() {
     printf '%s' "$k"
 }
 
-# ── main loop ───────────────────────────────────────────────────────────────
+# main loop
 refresh_files
 if (( ${#files[@]} == 0 )); then
     cleanup ; trap - EXIT INT TERM
@@ -259,7 +253,7 @@ while :; do
     key=$(read_key)
 
     case "$key" in
-        q|Q|$'\e')           break ;;                                       # q or Esc
+        q|Q|$'\e')           break ;;
         $'\e[A'|k)           (( selected > 0 ))                 && { ((selected--)); scroll=0; } ;;
         $'\e[B'|j)           (( selected < ${#files[@]} - 1 ))  && { ((selected++)); scroll=0; } ;;
         g)                   selected=0 ; scroll=0 ;;
