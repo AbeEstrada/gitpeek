@@ -45,6 +45,8 @@ selected=0
 scroll=0
 files=()
 statuses=()
+diff_cache=()
+diff_cache_for=-1
 
 refresh_files() {
     files=() ; statuses=()
@@ -66,6 +68,7 @@ refresh_files() {
             statuses+=("$st") ; files+=("$path")
         fi
     done < <(git status --porcelain 2>/dev/null)
+    diff_cache_for=-1
 }
 
 status_color() {
@@ -91,6 +94,15 @@ get_diff() {
         git diff --cached --no-color -- "$file" 2>/dev/null
         git diff          --no-color -- "$file" 2>/dev/null
     fi
+}
+
+rebuild_diff_cache() {
+    diff_cache=()
+    local _line
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        diff_cache+=("$_line")
+    done < <(get_diff "$selected")
+    diff_cache_for=$selected
 }
 
 colorize() {
@@ -123,7 +135,7 @@ draw() {
     local right_col=$(( left_w + 2 ))
     local right_w=$(( cols - left_w - 1 ))
 
-    printf '%sH%s2J' "$CSI" "$CSI"
+    printf '%sH' "$CSI"
 
     # current branch (or short sha if detached)
     local branch
@@ -156,7 +168,7 @@ draw() {
     for ((i=0; i<list_h; i++)); do
         fi=$(( start + i ))
         printf '%s%d;1H' "$CSI" $(( i + 2 ))
-        (( fi >= ${#files[@]} )) && continue
+        (( fi >= ${#files[@]} )) && { printf '%*s' "$left_w" ''; continue; }
         st="${statuses[fi]}"
         display="${files[fi]}"
         maxlen=$(( left_w - 4 ))
@@ -180,18 +192,15 @@ draw() {
             else
                 printf '%s%s%s %s' "$col" "$st" "$C_RESET" "$display"
             fi
+            pad=$(( left_w - ${#display} - 3 ))
+            (( pad > 0 )) && printf '%*s' "$pad" ''
         fi
     done
 
     # ── right panel: diff body ──
-    local -a dl=()
-    local _line
-    # the `|| [[ -n "$_line" ]]` picks up a trailing line with no newline
-    while IFS= read -r _line || [[ -n "$_line" ]]; do
-        dl+=("$_line")
-    done < <(get_diff "$selected")
+    (( diff_cache_for != selected )) && rebuild_diff_cache
     local right_h=$(( rows - 2 ))
-    local total=${#dl[@]}
+    local total=${#diff_cache[@]}
     local max_scroll=$(( total - right_h ))
     (( max_scroll < 0 )) && max_scroll=0
     (( scroll > max_scroll )) && scroll=$max_scroll
@@ -202,12 +211,13 @@ draw() {
         li=$(( scroll + i ))
         printf '%s%d;%dH' "$CSI" $(( i + 2 )) "$right_col"
         if (( li >= total )); then
-            printf '%s~%s' "$C_GREY" "$C_RESET"
+            printf '%s~%s%sK' "$C_GREY" "$C_RESET" "$CSI"
             continue
         fi
-        line="${dl[li]}"
+        line="${diff_cache[li]}"
         (( ${#line} > right_w )) && line="${line:0:right_w}"
         colorize "$line"
+        printf '%sK' "$CSI"
     done
 
     # ── bottom status bar ──
