@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# gitpeek — a tiny lazygit-inspired diff viewer, pure bash + git only.
+#
+# Controls (all plain ASCII — no PgUp/PgDn or Fn-keys required):
+#   j / k                    — move between changed files
+#   g / G                    — first / last file
+#   r                        — refresh file list
+#   q   or   Esc             — quit
+
+set -u
+
+# ── terminal escapes ────────────────────────────────────────────────────────
+ESC=$'\033' ; CSI="${ESC}["
+C_RESET="${CSI}0m"  ; C_BOLD="${CSI}1m"  ; C_DIM="${CSI}2m"  ; C_REV="${CSI}7m"
+C_RED="${CSI}31m"   ; C_GREEN="${CSI}32m" ; C_YEL="${CSI}33m"
+C_BLUE="${CSI}34m"  ; C_MAG="${CSI}35m"   ; C_CYAN="${CSI}36m"
+C_GREY="${CSI}90m"  ; C_BG_BLUE="${CSI}44m"
+
+# must be inside a git worktree
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "not inside a git repository" >&2
+    exit 1
+fi
+
+GIT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+cd "$GIT_ROOT" || { echo "cannot cd to repository root" >&2; exit 1; }
+
+STTY_ORIG=$(stty -g)
+cleanup() {
+    printf '%s?25h'   "$CSI"   # show cursor
+    printf '%s?1049l' "$CSI"   # leave alternate screen
+    stty "$STTY_ORIG" 2>/dev/null
+}
+trap cleanup EXIT INT TERM
+
+stty -echo -icanon time 0 min 1
+printf '%s?1049h' "$CSI"       # enter alternate screen
+printf '%s?25l'   "$CSI"       # hide cursor
+
+REDRAW=1
+trap 'REDRAW=1' WINCH          # redraw on terminal resize
+
+# ── state ───────────────────────────────────────────────────────────────────
+selected=0
+scroll=0
+files=()
+statuses=()
+
+refresh_files() {
+    files=() ; statuses=()
+    local line st path
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        st="${line:0:2}"
+        path="${line:3}"
+        [[ "$path" == *" -> "* ]] && path="${path##* -> }"
+        path="${path%\"}" ; path="${path#\"}"
+        if [[ "$st" == '??' && "$path" == */ ]]; then
+            local subfile
+            while IFS= read -r subfile; do
+                [[ -z "$subfile" ]] && continue
+                statuses+=("??")
+                files+=("$subfile")
+            done < <(find "${path%/}" -type f 2>/dev/null | LC_ALL=C sort)
+        else
+            statuses+=("$st") ; files+=("$path")
+        fi
+    done < <(git status --porcelain 2>/dev/null)
+}
+
+status_color() {
+    case "$1" in
+        \?\?) printf '%s' "$C_RED"   ;;   # untracked
+        *M*)  printf '%s' "$C_YEL"   ;;   # modified
+        *A*)  printf '%s' "$C_GREEN" ;;   # added
+        *D*)  printf '%s' "$C_RED"   ;;   # deleted
+        *R*)  printf '%s' "$C_MAG"   ;;   # renamed
+        *)    printf '%s' "$C_CYAN"  ;;
+    esac
+}
+
+get_diff() {
+    local idx="$1"
+    (( idx < 0 || idx >= ${#files[@]} )) && { echo "(no changes)"; return; }
+    local file="${files[idx]}" st="${statuses[idx]}"
+    if [[ "$st" == '??' ]]; then
+        # untracked: diff against nothing so the whole file shows as additions
+        git diff --no-index --no-color -- /dev/null "$file" 2>/dev/null
+    else
+        # show staged and unstaged together
+        git diff --cached --no-color -- "$file" 2>/dev/null
+        git diff          --no-color -- "$file" 2>/dev/null
+    fi
+}
+
+colorize() {
+    local l="$1"
+    case "$l" in
+        '+++ '*|'--- '*)     printf '%s%s%s' "$C_BOLD"          "$l" "$C_RESET" ;;
+        '+'*)                printf '%s%s%s' "$C_GREEN"         "$l" "$C_RESET" ;;
+        '-'*)                printf '%s%s%s' "$C_RED"           "$l" "$C_RESET" ;;
+        '@@'*)               printf '%s%s%s' "$C_CYAN"          "$l" "$C_RESET" ;;
+        'diff '*|'index '*)  printf '%s%s%s' "$C_DIM$C_BLUE"    "$l" "$C_RESET" ;;
+        *)                   printf '%s' "$l" ;;
+    esac
+}
+
+# ── drawing ─────────────────────────────────────────────────────────────────
+draw() {
+    local rows cols
+    rows=$(tput lines) ; cols=$(tput cols)
+
+    if (( cols < 40 || rows < 10 )); then
+        printf '%sH%s2J' "$CSI" "$CSI"
+        printf 'terminal too small (need at least 40x10)\n'
+        return
+    fi
+
+    # split: left panel ~32% wide, clamped
+    local left_w=$(( cols * 32 / 100 ))
+    (( left_w < 22 )) && left_w=22
+    (( left_w > 48 )) && left_w=48
+    local right_col=$(( left_w + 2 ))
+    local right_w=$(( cols - left_w - 1 ))
+
+    printf '%sH%s2J' "$CSI" "$CSI"
+
+    # current branch (or short sha if detached)
+    local branch
+    branch=$(git branch --show-current 2>/dev/null)
+    [[ -z "$branch" ]] && branch="$(git rev-parse --short HEAD 2>/dev/null) (detached)"
+
+    # ── panel headers ──
+    local left_title=" Branch: $branch "
+    (( ${#left_title} > left_w )) && left_title="${left_title:0:left_w}"
+    printf '%s1;1H%s%s%-*s%s' "$CSI" "$C_BG_BLUE" "$C_BOLD" "$left_w" "$left_title" "$C_RESET"
+
+    local cur_file="${files[selected]:-<none>}"
+    local cur_st="${statuses[selected]:-  }"
+    local right_title=" Diff:  $cur_st  $cur_file "
+    (( ${#right_title} > right_w )) && right_title="${right_title:0:right_w}"
+    printf '%s1;%dH%s%s%-*s%s' "$CSI" "$right_col" "$C_BG_BLUE" "$C_BOLD" "$right_w" "$right_title" "$C_RESET"
+
+    # ── vertical divider ──
+    local r
+    for ((r=2; r<=rows-1; r++)); do
+        printf '%s%d;%dH%s│%s' "$CSI" "$r" $(( left_w + 1 )) "$C_GREY" "$C_RESET"
+    done
+
+    # ── left panel: file list ──
+    local list_h=$(( rows - 2 ))
+    local start=0
+    (( selected >= list_h )) && start=$(( selected - list_h + 1 ))
+
+    local i fi st display maxlen pad col
+    for ((i=0; i<list_h; i++)); do
+        fi=$(( start + i ))
+        printf '%s%d;1H' "$CSI" $(( i + 2 ))
+        (( fi >= ${#files[@]} )) && continue
+        st="${statuses[fi]}"
+        display="${files[fi]}"
+        maxlen=$(( left_w - 4 ))
+        if (( ${#display} > maxlen )); then
+            # take the last (maxlen-1) chars; bash 3.2 has no negative offset,
+            # so compute a positive offset instead.
+            display="…${display:$(( ${#display} - maxlen + 1 ))}"
+        fi
+        if (( fi == selected )); then
+            pad=$(( left_w - ${#display} - 4 ))
+            (( pad < 0 )) && pad=0
+            printf '%s%s %s %*s%s' "$C_REV" "$st" "$display" "$pad" '' "$C_RESET"
+        else
+            col=$(status_color "$st")
+            printf '%s%s%s %s' "$col" "$st" "$C_RESET" "$display"
+        fi
+    done
+
+    # ── right panel: diff body ──
+    local -a dl=()
+    local _line
+    # the `|| [[ -n "$_line" ]]` picks up a trailing line with no newline
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        dl+=("$_line")
+    done < <(get_diff "$selected")
+    local right_h=$(( rows - 2 ))
+    local total=${#dl[@]}
+    local max_scroll=$(( total - right_h ))
+    (( max_scroll < 0 )) && max_scroll=0
+    (( scroll > max_scroll )) && scroll=$max_scroll
+    (( scroll < 0 )) && scroll=0
+
+    local li line
+    for ((i=0; i<right_h; i++)); do
+        li=$(( scroll + i ))
+        printf '%s%d;%dH' "$CSI" $(( i + 2 )) "$right_col"
+        if (( li >= total )); then
+            printf '%s~%s' "$C_GREY" "$C_RESET"
+            continue
+        fi
+        line="${dl[li]}"
+        (( ${#line} > right_w )) && line="${line:0:right_w}"
+        colorize "$line"
+    done
+
+    # ── bottom status bar ──
+    printf '%s%d;1H' "$CSI" "$rows"
+    local nfiles=${#files[@]}
+    local footer=" jk file · g/G top/bot · r refresh · q quit · $((selected+1))/$nfiles "
+    (( ${#footer} > cols )) && footer="${footer:0:cols}"
+    printf '%s%s%-*s%s' "$C_BG_BLUE" "$C_BOLD" "$cols" "$footer" "$C_RESET"
+}
+
+# ── key handling ────────────────────────────────────────────────────────────
+# bash 3.2 doesn't accept fractional `read -t` timeouts, so we steer the
+# terminal driver instead: after an ESC byte we flip stdin into non-blocking
+# mode with a 100ms timeout (stty VMIN=0 VTIME=1), slurp the rest of the
+# escape sequence, and flip back. terminals deliver the whole sequence in one
+# burst, so the extra reads return immediately.
+read_key() {
+    local k rest
+    IFS= read -rsn1 k || { printf ''; return; }
+    if [[ "$k" == $'\e' ]]; then
+        stty min 0 time 1
+        IFS= read -rsn5 rest
+        stty min 1 time 0
+        k+="$rest"
+    fi
+    printf '%s' "$k"
+}
+
+# ── main loop ───────────────────────────────────────────────────────────────
+refresh_files
+if (( ${#files[@]} == 0 )); then
+    cleanup ; trap - EXIT INT TERM
+    echo "working tree is clean — nothing to show"
+    exit 0
+fi
+
+while :; do
+    if (( REDRAW )); then draw ; REDRAW=0 ; fi
+    key=$(read_key)
+
+    case "$key" in
+        q|Q|$'\e')           break ;;                                       # q or Esc
+        $'\e[A'|k)           (( selected > 0 ))                 && { ((selected--)); scroll=0; } ;;
+        $'\e[B'|j)           (( selected < ${#files[@]} - 1 ))  && { ((selected++)); scroll=0; } ;;
+        g)                   selected=0 ; scroll=0 ;;
+        G)                   selected=$(( ${#files[@]} - 1 )) ; scroll=0 ;;
+        r|R)                 refresh_files
+                             (( ${#files[@]} == 0 )) && break
+                             (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
+                             (( selected < 0 )) && selected=0
+                             scroll=0 ;;
+    esac
+    REDRAW=1
+done
