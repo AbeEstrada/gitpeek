@@ -10,12 +10,51 @@ C_RED="${CSI}31m"   ; C_GREEN="${CSI}32m" ; C_YEL="${CSI}33m"
 C_BLUE="${CSI}34m"  ; C_MAG="${CSI}35m"   ; C_CYAN="${CSI}36m"
 C_GREY="${CSI}90m"  ; C_BG_BLUE="${CSI}44m"
 
+hex_fg() {
+    local hex="${1#'#'}"
+    printf '%s38;2;%d;%d;%dm' "$CSI" "$(( 16#${hex:0:2} ))" "$(( 16#${hex:2:2} ))" "$(( 16#${hex:4:2} ))"
+}
+hex_bg() {
+    local hex="${1#'#'}"
+    printf '%s48;2;%d;%d;%dm' "$CSI" "$(( 16#${hex:0:2} ))" "$(( 16#${hex:2:2} ))" "$(( 16#${hex:4:2} ))"
+}
+
+TRUECOLOR=0
+case "${COLORTERM-}" in
+    truecolor|24bit) TRUECOLOR=1 ;;
+esac
+
+HEX_RED="${HEX_RED:-#FF5555}"
+HEX_GREEN="${HEX_GREEN:-#50FA7B}"
+HEX_YEL="${HEX_YEL:-#F1FA8C}"
+HEX_BLUE="${HEX_BLUE:-#6272A4}"
+HEX_MAG="${HEX_MAG:-#FF79C6}"
+HEX_CYAN="${HEX_CYAN:-#8BE9FD}"
+HEX_GREY="${HEX_GREY:-#6272A4}"
+HEX_BG_BLUE="${HEX_BG_BLUE:-#44475A}"
+
 # theme
-T_UNTRACKED="$C_RED"     ; T_MODIFIED="$C_YEL"  ; T_ADDED="$C_GREEN"
-T_DELETED="$C_RED"       ; T_RENAMED="$C_MAG"   ; T_OTHER="$C_CYAN"
-T_DIFF_ADD="$C_GREEN"    ; T_DIFF_DEL="$C_RED"
-T_DIFF_HUNK="$C_CYAN"    ; T_DIFF_META="$C_DIM$C_BLUE" ; T_DIFF_HDR="$C_BOLD"
-T_HEADER_BG="$C_BG_BLUE" ; T_DIVIDER="$C_GREY"
+if (( TRUECOLOR )); then
+    T_UNTRACKED="$(hex_fg "$HEX_RED")"
+    T_MODIFIED="$(hex_fg "$HEX_YEL")"
+    T_ADDED="$(hex_fg "$HEX_GREEN")"
+    T_DELETED="$(hex_fg "$HEX_RED")"
+    T_RENAMED="$(hex_fg "$HEX_MAG")"
+    T_OTHER="$(hex_fg "$HEX_CYAN")"
+    T_DIFF_ADD="$(hex_fg "$HEX_GREEN")"
+    T_DIFF_DEL="$(hex_fg "$HEX_RED")"
+    T_DIFF_HUNK="$(hex_fg "$HEX_CYAN")"
+    T_DIFF_META="${C_DIM}$(hex_fg "$HEX_BLUE")"
+    T_DIFF_HDR="$C_BOLD"
+    T_HEADER_BG="$(hex_bg "$HEX_BG_BLUE")"
+    T_DIVIDER="$(hex_fg "$HEX_GREY")"
+else
+    T_UNTRACKED="$C_RED"     ; T_MODIFIED="$C_YEL"  ; T_ADDED="$C_GREEN"
+    T_DELETED="$C_RED"       ; T_RENAMED="$C_MAG"   ; T_OTHER="$C_CYAN"
+    T_DIFF_ADD="$C_GREEN"    ; T_DIFF_DEL="$C_RED"
+    T_DIFF_HUNK="$C_CYAN"    ; T_DIFF_META="$C_DIM$C_BLUE" ; T_DIFF_HDR="$C_BOLD"
+    T_HEADER_BG="$C_BG_BLUE" ; T_DIVIDER="$C_GREY"
+fi
 
 # must be inside a git worktree
 if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
