@@ -24,14 +24,14 @@ case "${COLORTERM-}" in
     truecolor|24bit) TRUECOLOR=1 ;;
 esac
 
-HEX_RED="${HEX_RED:-#FF5555}"
-HEX_GREEN="${HEX_GREEN:-#50FA7B}"
-HEX_YEL="${HEX_YEL:-#F1FA8C}"
-HEX_BLUE="${HEX_BLUE:-#6272A4}"
-HEX_MAG="${HEX_MAG:-#FF79C6}"
-HEX_CYAN="${HEX_CYAN:-#8BE9FD}"
-HEX_GREY="${HEX_GREY:-#6272A4}"
-HEX_BG_BLUE="${HEX_BG_BLUE:-#44475A}"
+HEX_RED="${HEX_RED:-#F07396}"
+HEX_GREEN="${HEX_GREEN:-#99EE93}"
+HEX_YEL="${HEX_YEL:-#F7E992}"
+HEX_BLUE="${HEX_BLUE:-#4BA4ED}"
+HEX_MAG="${HEX_MAG:-#B27FFF}"
+HEX_CYAN="${HEX_CYAN:-#9AEDFE}"
+HEX_GREY="${HEX_GREY:-#6E7A8A}"
+HEX_BG_BLUE="${HEX_BG_BLUE:-#3A4A7A}"
 
 # theme
 if (( TRUECOLOR )); then
@@ -44,16 +44,24 @@ if (( TRUECOLOR )); then
     T_DIFF_ADD="$(hex_fg "$HEX_GREEN")"
     T_DIFF_DEL="$(hex_fg "$HEX_RED")"
     T_DIFF_HUNK="$(hex_fg "$HEX_CYAN")"
-    T_DIFF_META="${C_DIM}$(hex_fg "$HEX_BLUE")"
+    T_DIFF_META="$(hex_fg "$HEX_BLUE")"
     T_DIFF_HDR="$C_BOLD"
     T_HEADER_BG="$(hex_bg "$HEX_BG_BLUE")"
     T_DIVIDER="$(hex_fg "$HEX_GREY")"
 else
-    T_UNTRACKED="$C_RED"     ; T_MODIFIED="$C_YEL"  ; T_ADDED="$C_GREEN"
-    T_DELETED="$C_RED"       ; T_RENAMED="$C_MAG"   ; T_OTHER="$C_CYAN"
-    T_DIFF_ADD="$C_GREEN"    ; T_DIFF_DEL="$C_RED"
-    T_DIFF_HUNK="$C_CYAN"    ; T_DIFF_META="$C_DIM$C_BLUE" ; T_DIFF_HDR="$C_BOLD"
-    T_HEADER_BG="$C_BG_BLUE" ; T_DIVIDER="$C_GREY"
+    T_UNTRACKED="$C_RED"
+    T_MODIFIED="$C_YEL"
+    T_ADDED="$C_GREEN"
+    T_DELETED="$C_RED"
+    T_RENAMED="$C_MAG"
+    T_OTHER="$C_CYAN"
+    T_DIFF_ADD="$C_GREEN"
+    T_DIFF_DEL="$C_RED"
+    T_DIFF_HUNK="$C_CYAN"
+    T_DIFF_META="$C_DIM$C_BLUE"
+    T_DIFF_HDR="$C_BOLD"
+    T_HEADER_BG="$C_BG_BLUE"
+    T_DIVIDER="$C_GREY"
 fi
 
 # must be inside a git worktree
