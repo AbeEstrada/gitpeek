@@ -95,6 +95,7 @@ files=()
 statuses=()
 diff_cache=()
 diff_cache_for=-1
+pending_discard=0
 
 refresh_files() {
     files=() ; statuses=()
@@ -271,9 +272,16 @@ draw() {
     # bottom status bar
     printf '%s%d;1H' "$CSI" "$rows"
     local nfiles=${#files[@]}
-    local footer=" jk file · JK diff · g/G top/bottom · r refresh · q quit · $((selected+1))/$nfiles "
-    (( ${#footer} > cols )) && footer="${footer:0:cols}"
-    printf '%s%s%-*s%s' "$T_HEADER_BG" "$C_BOLD" "$cols" "$footer" "$C_RESET"
+    if (( pending_discard )); then
+        local fname="${files[selected]:-}"
+        local footer="  Discard changes to '$fname'?  y = confirm · any other key = cancel  "
+        (( ${#footer} > cols )) && footer="${footer:0:cols}"
+        printf '%s%s%s%-*s%s' "$T_HEADER_BG" "$C_BOLD" "$T_DIFF_DEL" "$cols" "$footer" "$C_RESET"
+    else
+        local footer=" jk file · JK diff · g/G top/bottom · r refresh · d discard · q quit · $((selected+1))/$nfiles "
+        (( ${#footer} > cols )) && footer="${footer:0:cols}"
+        printf '%s%s%-*s%s' "$T_HEADER_BG" "$C_BOLD" "$cols" "$footer" "$C_RESET"
+    fi
 }
 
 # key handling
@@ -306,20 +314,37 @@ while :; do
     if (( REDRAW )); then draw ; REDRAW=0 ; fi
     key=$(read_key)
 
-    case "$key" in
-        q|Q|$'\e')           break ;;
-        $'\e[A'|k)           (( selected > 0 ))                 && { ((selected--)); scroll=0; } ;;
-        $'\e[B'|j)           (( selected < ${#files[@]} - 1 ))  && { ((selected++)); scroll=0; } ;;
-        g)                   selected=0 ; scroll=0 ;;
-        G)                   selected=$(( ${#files[@]} - 1 )) ; scroll=0 ;;
-        r|R)                 refresh_files
+    if (( pending_discard )); then
+        case "$key" in
+            y|Y)             f="${files[selected]}"
+                             st="${statuses[selected]}"
+                             if [[ "$st" == '??' ]]; then
+                                 rm -f -- "$f"
+                             else
+                                 git restore --staged -- "$f" 2>/dev/null
+                                 git restore -- "$f" 2>/dev/null
+                             fi
+                             pending_discard=0
+                             refresh_files
+                             (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
+                             (( selected < 0 )) && selected=0 ;;
+            *)               pending_discard=0 ;;
+        esac
+    else
+        case "$key" in
+            q|Q|$'\e')       break ;;
+            $'\e[A'|k)       (( selected > 0 ))                && { ((selected--)); scroll=0; } ;;
+            $'\e[B'|j)       (( selected < ${#files[@]} - 1 )) && { ((selected++)); scroll=0; } ;;
+            g)               selected=0 ; scroll=0 ;;
+            G)               selected=$(( ${#files[@]} - 1 )) ; scroll=0 ;;
+            r|R)             refresh_files
                              (( ${#files[@]} == 0 )) && break
                              (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
                              (( selected < 0 )) && selected=0
                              scroll=0 ;;
-        J|$'\e[6~')          ((scroll++)) ;;
-        K|$'\e[5~')          (( scroll > 0 )) && ((scroll--)) ;;
-        ' ')                 x="${statuses[selected]:0:1}"
+            J|$'\e[6~')      ((scroll++)) ;;
+            K|$'\e[5~')      (( scroll > 0 )) && ((scroll--)) ;;
+            ' ')             x="${statuses[selected]:0:1}"
                              f="${files[selected]}"
                              if [[ "$x" == ' ' || "$x" == '?' ]]; then
                                  git add -- "$f"
@@ -329,6 +354,8 @@ while :; do
                              refresh_files
                              (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
                              (( selected < 0 )) && selected=0 ;;
-    esac
+            d|D)             (( ${#files[@]} > 0 )) && pending_discard=1 ;;
+        esac
+    fi
     REDRAW=1
 done
