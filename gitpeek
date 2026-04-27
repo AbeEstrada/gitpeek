@@ -10,6 +10,13 @@ C_RED="${CSI}31m"   ; C_GREEN="${CSI}32m" ; C_YEL="${CSI}33m"
 C_BLUE="${CSI}34m"  ; C_MAG="${CSI}35m"   ; C_CYAN="${CSI}36m"
 C_GREY="${CSI}90m"  ; C_BG_BLUE="${CSI}44m"
 
+# theme
+T_UNTRACKED="$C_RED"     ; T_MODIFIED="$C_YEL"  ; T_ADDED="$C_GREEN"
+T_DELETED="$C_RED"       ; T_RENAMED="$C_MAG"   ; T_OTHER="$C_CYAN"
+T_DIFF_ADD="$C_GREEN"    ; T_DIFF_DEL="$C_RED"
+T_DIFF_HUNK="$C_CYAN"    ; T_DIFF_META="$C_DIM$C_BLUE" ; T_DIFF_HDR="$C_BOLD"
+T_HEADER_BG="$C_BG_BLUE" ; T_DIVIDER="$C_GREY"
+
 # must be inside a git worktree
 if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     echo "not inside a git repository" >&2
@@ -67,12 +74,12 @@ refresh_files() {
 
 status_color() {
     case "$1" in
-        \?\?) printf '%s' "$C_RED"   ;;   # untracked
-        *M*)  printf '%s' "$C_YEL"   ;;   # modified
-        *A*)  printf '%s' "$C_GREEN" ;;   # added
-        *D*)  printf '%s' "$C_RED"   ;;   # deleted
-        *R*)  printf '%s' "$C_MAG"   ;;   # renamed
-        *)    printf '%s' "$C_CYAN"  ;;
+        \?\?) printf '%s' "$T_UNTRACKED" ;;   # untracked
+        *M*)  printf '%s' "$T_MODIFIED"  ;;   # modified
+        *A*)  printf '%s' "$T_ADDED"     ;;   # added
+        *D*)  printf '%s' "$T_DELETED"   ;;   # deleted
+        *R*)  printf '%s' "$T_RENAMED"   ;;   # renamed
+        *)    printf '%s' "$T_OTHER"     ;;
     esac
 }
 
@@ -102,11 +109,11 @@ rebuild_diff_cache() {
 colorize() {
     local l="$1"
     case "$l" in
-        '+++ '*|'--- '*)     printf '%s%s%s' "$C_BOLD"          "$l" "$C_RESET" ;;
-        '+'*)                printf '%s%s%s' "$C_GREEN"         "$l" "$C_RESET" ;;
-        '-'*)                printf '%s%s%s' "$C_RED"           "$l" "$C_RESET" ;;
-        '@@'*)               printf '%s%s%s' "$C_CYAN"          "$l" "$C_RESET" ;;
-        'diff '*|'index '*)  printf '%s%s%s' "$C_DIM$C_BLUE"    "$l" "$C_RESET" ;;
+        '+++ '*|'--- '*)     printf '%s%s%s' "$T_DIFF_HDR"  "$l" "$C_RESET" ;;
+        '+'*)                printf '%s%s%s' "$T_DIFF_ADD"  "$l" "$C_RESET" ;;
+        '-'*)                printf '%s%s%s' "$T_DIFF_DEL"  "$l" "$C_RESET" ;;
+        '@@'*)               printf '%s%s%s' "$T_DIFF_HUNK" "$l" "$C_RESET" ;;
+        'diff '*|'index '*)  printf '%s%s%s' "$T_DIFF_META" "$l" "$C_RESET" ;;
         *)                   printf '%s' "$l" ;;
     esac
 }
@@ -139,18 +146,18 @@ draw() {
     # panel headers
     local left_title=" Branch: $branch "
     (( ${#left_title} > left_w )) && left_title="${left_title:0:left_w}"
-    printf '%s1;1H%s%s%-*s%s' "$CSI" "$C_BG_BLUE" "$C_BOLD" "$left_w" "$left_title" "$C_RESET"
+    printf '%s1;1H%s%s%-*s%s' "$CSI" "$T_HEADER_BG" "$C_BOLD" "$left_w" "$left_title" "$C_RESET"
 
     local cur_file="${files[selected]:-<none>}"
     local cur_st="${statuses[selected]:-  }"
     local right_title=" Diff:  $cur_st  $cur_file "
     (( ${#right_title} > right_w )) && right_title="${right_title:0:right_w}"
-    printf '%s1;%dH%s%s%-*s%s' "$CSI" "$right_col" "$C_BG_BLUE" "$C_BOLD" "$right_w" "$right_title" "$C_RESET"
+    printf '%s1;%dH%s%s%-*s%s' "$CSI" "$right_col" "$T_HEADER_BG" "$C_BOLD" "$right_w" "$right_title" "$C_RESET"
 
     # vertical divider
     local r
     for ((r=2; r<=rows-1; r++)); do
-        printf '%s%d;%dH%s│%s' "$CSI" "$r" $(( left_w + 1 )) "$C_GREY" "$C_RESET"
+        printf '%s%d;%dH%s│%s' "$CSI" "$r" $(( left_w + 1 )) "$T_DIVIDER" "$C_RESET"
     done
 
     # left panel: file list
@@ -205,7 +212,7 @@ draw() {
         li=$(( scroll + i ))
         printf '%s%d;%dH' "$CSI" $(( i + 2 )) "$right_col"
         if (( li >= total )); then
-            printf '%s~%s%sK' "$C_GREY" "$C_RESET" "$CSI"
+            printf '%s~%s%sK' "$T_DIVIDER" "$C_RESET" "$CSI"
             continue
         fi
         line="${diff_cache[li]}"
@@ -219,7 +226,7 @@ draw() {
     local nfiles=${#files[@]}
     local footer=" jk file · JK diff · g/G top/bottom · r refresh · q quit · $((selected+1))/$nfiles "
     (( ${#footer} > cols )) && footer="${footer:0:cols}"
-    printf '%s%s%-*s%s' "$C_BG_BLUE" "$C_BOLD" "$cols" "$footer" "$C_RESET"
+    printf '%s%s%-*s%s' "$T_HEADER_BG" "$C_BOLD" "$cols" "$footer" "$C_RESET"
 }
 
 # key handling
