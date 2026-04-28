@@ -323,7 +323,7 @@ draw() {
         (( ${#footer} > cols )) && footer="${footer:0:cols}"
         printf '%s%s%s%-*s%s' "$T_HEADER_BG" "$C_BOLD" "$T_DIFF_DEL" "$cols" "$footer" "$C_RESET"
     else
-        local footer=" jk file · JK diff · g/G top/bottom · r refresh · d discard · q quit · $((selected+1))/$nfiles "
+        local footer=" jk files · JK diff · g/G top/bottom · r refresh · e edit · d discard · q quit · $((selected+1))/$nfiles "
         (( ${#footer} > cols )) && footer="${footer:0:cols}"
         printf '%s%s%-*s%s' "$T_HEADER_BG" "$C_BOLD" "$cols" "$footer" "$C_RESET"
     fi
@@ -403,6 +403,19 @@ while :; do
                              refresh_commits
                              (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
                              (( selected < 0 )) && selected=0 ;;
+            e|E)             if (( ${#files[@]} > 0 )); then
+                                 f="${files[selected]}"
+                                 cleanup
+                                 ${EDITOR:-vi} -- "$f"
+                                 stty -echo -icanon time 0 min 1
+                                 printf '%s?1049h' "$CSI"
+                                 printf '%s?25l'   "$CSI"
+                                 refresh_files
+                                 refresh_commits
+                                 (( ${#files[@]} == 0 )) && break
+                                 (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
+                                 (( selected < 0 )) && selected=0
+                             fi ;;
             d|D)             (( ${#files[@]} > 0 )) && pending_discard=1 ;;
         esac
     fi
