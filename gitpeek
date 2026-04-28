@@ -8,7 +8,7 @@ ESC=$'\033' ; CSI="${ESC}["
 C_RESET="${CSI}0m"  ; C_BOLD="${CSI}1m"  ; C_BOLD_OFF="${CSI}22m"  ; C_DIM="${CSI}2m"  ; C_REV="${CSI}7m"
 C_RED="${CSI}31m"   ; C_GREEN="${CSI}32m" ; C_YEL="${CSI}33m"
 C_BLUE="${CSI}34m"  ; C_MAG="${CSI}35m"   ; C_CYAN="${CSI}36m"
-C_GREY="${CSI}90m"  ; C_BG_BLUE="${CSI}44m"
+C_GREY="${CSI}90m"  ; C_WHITE="${CSI}37m" ; C_BG_BLUE="${CSI}44m"
 
 hex_fg() {
     local hex="${1#'#'}"
@@ -31,6 +31,7 @@ HEX_BLUE="${HEX_BLUE:-#4BA4ED}"
 HEX_MAG="${HEX_MAG:-#B27FFF}"
 HEX_CYAN="${HEX_CYAN:-#9AEDFE}"
 HEX_GREY="${HEX_GREY:-#6E7A8A}"
+HEX_COMMIT="${HEX_COMMIT:-#A8B8C8}"
 HEX_BG_BLUE="${HEX_BG_BLUE:-#3A4A7A}"
 
 # theme
@@ -48,6 +49,7 @@ if (( TRUECOLOR )); then
     T_DIFF_HDR="$C_BOLD"
     T_HEADER_BG="$(hex_bg "$HEX_BG_BLUE")"
     T_DIVIDER="$(hex_fg "$HEX_GREY")"
+    T_COMMIT="$(hex_fg "$HEX_COMMIT")"
 else
     T_UNTRACKED="$C_RED"
     T_MODIFIED="$C_YEL"
@@ -62,6 +64,7 @@ else
     T_DIFF_HDR="$C_BOLD"
     T_HEADER_BG="$C_BG_BLUE"
     T_DIVIDER="$C_GREY"
+    T_COMMIT="$C_WHITE"
 fi
 
 # must be inside a git worktree
@@ -96,6 +99,7 @@ statuses=()
 diff_cache=()
 diff_cache_for=-1
 pending_discard=0
+commits_cache=()
 
 refresh_files() {
     files=() ; statuses=()
@@ -118,6 +122,26 @@ refresh_files() {
         fi
     done < <(git status --porcelain 2>/dev/null)
     diff_cache_for=-1
+}
+
+refresh_commits() {
+    commits_cache=()
+    local base _line
+    base=$(git show-branch -a 2>/dev/null \
+        | grep '\*' \
+        | grep -v "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" \
+        | head -n1 \
+        | sed 's/.*\[\([^]~^]*\).*/\1/')
+    local log_cmd
+    if [[ -n "$base" ]]; then
+        log_cmd="git log ${base}..HEAD --oneline --no-decorate 2>/dev/null"
+    else
+        log_cmd="git log --oneline --no-decorate -20 2>/dev/null"
+    fi
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        [[ -z "$_line" ]] && continue
+        commits_cache+=("$_line")
+    done < <(eval "$log_cmd")
 }
 
 status_color() {
@@ -208,13 +232,14 @@ draw() {
         printf '%s%d;%dH%s│%s' "$CSI" "$r" $(( left_w + 1 )) "$T_DIVIDER" "$C_RESET"
     done
 
-    # left panel: file list
+    # left panel: top half = file list
     local list_h=$(( rows - 2 ))
+    local top_h=$(( list_h / 2 ))
     local start=0
-    (( selected >= list_h )) && start=$(( selected - list_h + 1 ))
+    (( selected >= top_h )) && start=$(( selected - top_h + 1 ))
 
     local i fi st display maxlen pad col
-    for ((i=0; i<list_h; i++)); do
+    for ((i=0; i<top_h; i++)); do
         fi=$(( start + i ))
         printf '%s%d;1H' "$CSI" $(( i + 2 ))
         (( fi >= ${#files[@]} )) && { printf '%*s' "$left_w" ''; continue; }
@@ -222,8 +247,6 @@ draw() {
         display="${files[fi]}"
         maxlen=$(( left_w - 4 ))
         if (( ${#display} > maxlen )); then
-            # take the last (maxlen-1) chars; bash 3.2 has no negative offset,
-            # so compute a positive offset instead.
             display="…${display:$(( ${#display} - maxlen + 1 ))}"
         fi
         if (( fi == selected )); then
@@ -244,6 +267,28 @@ draw() {
             pad=$(( left_w - ${#display} - 3 ))
             (( pad > 0 )) && printf '%*s' "$pad" ''
         fi
+    done
+
+    # left panel: bottom half = branch commits
+    local commits_row=$(( top_h + 2 ))
+    local commits_title=" Commits "
+    (( ${#commits_title} > left_w )) && commits_title="${commits_title:0:left_w}"
+    printf '%s%d;1H%s%s%-*s%s' "$CSI" "$commits_row" "$T_HEADER_BG" "$C_BOLD" "$left_w" "$commits_title" "$C_RESET"
+
+    local bot_h=$(( list_h - top_h - 1 ))
+    local nc=${#commits_cache[@]}
+    for ((i=0; i<bot_h; i++)); do
+        printf '%s%d;1H' "$CSI" $(( commits_row + 1 + i ))
+        if (( i >= nc )); then
+            printf '%*s' "$left_w" ''
+            continue
+        fi
+        display="${commits_cache[i]}"
+        maxlen=$(( left_w - 1 ))
+        (( ${#display} > maxlen )) && display="${display:0:maxlen}"
+        printf '%s%s%s' "$T_COMMIT" "$display" "$C_RESET"
+        pad=$(( left_w - ${#display} ))
+        (( pad > 0 )) && printf '%*s' "$pad" ''
     done
 
     # right panel: diff body
@@ -304,6 +349,7 @@ read_key() {
 
 # main loop
 refresh_files
+refresh_commits
 if (( ${#files[@]} == 0 )); then
     cleanup ; trap - EXIT INT TERM
     echo "working tree is clean — nothing to show"
@@ -326,6 +372,7 @@ while :; do
                              fi
                              pending_discard=0
                              refresh_files
+                             refresh_commits
                              (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
                              (( selected < 0 )) && selected=0 ;;
             *)               pending_discard=0 ;;
@@ -338,6 +385,7 @@ while :; do
             g)               selected=0 ; scroll=0 ;;
             G)               selected=$(( ${#files[@]} - 1 )) ; scroll=0 ;;
             r|R)             refresh_files
+                             refresh_commits
                              (( ${#files[@]} == 0 )) && break
                              (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
                              (( selected < 0 )) && selected=0
@@ -352,6 +400,7 @@ while :; do
                                  git restore --staged -- "$f"
                              fi
                              refresh_files
+                             refresh_commits
                              (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
                              (( selected < 0 )) && selected=0 ;;
             d|D)             (( ${#files[@]} > 0 )) && pending_discard=1 ;;
