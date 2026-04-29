@@ -100,6 +100,10 @@ diff_cache=()
 diff_cache_for=-1
 pending_discard=0
 commits_cache=()
+tree_view=1
+view_items=()
+view_types=()
+view_refs=()
 
 refresh_files() {
     files=() ; statuses=()
@@ -122,6 +126,61 @@ refresh_files() {
         fi
     done < <(git status --porcelain 2>/dev/null)
     diff_cache_for=-1
+}
+
+# Rebuild the view arrays from files[]/statuses[].
+# tree_view=1: group files under their immediate parent directory folder rows.
+# tree_view=0: flat list mirroring files[] directly.
+build_view() {
+    view_items=() ; view_types=() ; view_refs=()
+    if (( ! tree_view )); then
+        local _i
+        for (( _i=0; _i<${#files[@]}; _i++ )); do
+            view_items+=("${files[_i]}") ; view_types+=("file") ; view_refs+=("$_i")
+        done
+        diff_cache_for=-1 ; return
+    fi
+    local _i _f _dir _seen=$'\n' _j
+    # root-level files (no slash in path) come first
+    for (( _i=0; _i<${#files[@]}; _i++ )); do
+        _f="${files[_i]}"
+        if [[ "$_f" != */* ]]; then
+            view_items+=("$_f") ; view_types+=("file") ; view_refs+=("$_i")
+        fi
+    done
+    # then files grouped by immediate parent directory
+    for (( _i=0; _i<${#files[@]}; _i++ )); do
+        _f="${files[_i]}"
+        [[ "$_f" != */* ]] && continue
+        _dir="${_f%/*}"
+        case "$_seen" in
+            *$'\n'"$_dir"$'\n'*) ;;
+            *)
+                _seen="${_seen}${_dir}"$'\n'
+                view_items+=("${_dir}/") ; view_types+=("folder") ; view_refs+=("$_dir")
+                for (( _j=0; _j<${#files[@]}; _j++ )); do
+                    # only direct children of _dir (not deeper subdirectories)
+                    if [[ "${files[_j]}" == "$_dir/"* && "${files[_j]}" != "$_dir/"*"/"* ]]; then
+                        view_items+=("  ${files[_j]##*/}") ; view_types+=("file") ; view_refs+=("$_j")
+                    fi
+                done ;;
+        esac
+    done
+    diff_cache_for=-1
+}
+
+# Returns "staged", "mixed", or "unstaged" for a directory's direct children.
+folder_agg_status() {
+    local _dir="$1" _hs=0 _hu=0 _i _x
+    for (( _i=0; _i<${#files[@]}; _i++ )); do
+        if [[ "${files[_i]}" == "$_dir/"* && "${files[_i]}" != "$_dir/"*"/"* ]]; then
+            _x="${statuses[_i]:0:1}"
+            if [[ "$_x" == ' ' || "$_x" == '?' ]]; then _hu=1 ; else _hs=1 ; fi
+        fi
+    done
+    (( _hs && _hu )) && { printf 'mixed' ; return ; }
+    (( _hs ))        && { printf 'staged' ; return ; }
+    printf 'unstaged'
 }
 
 refresh_commits() {
@@ -171,10 +230,16 @@ get_diff() {
 
 rebuild_diff_cache() {
     diff_cache=()
-    local _line
-    while IFS= read -r _line || [[ -n "$_line" ]]; do
-        diff_cache+=("$_line")
-    done < <(get_diff "$selected")
+    local _line _vtype="${view_types[selected]:-file}" _vref="${view_refs[selected]:-$selected}"
+    if [[ "$_vtype" == "folder" ]]; then
+        diff_cache+=("" "    ▼ ${_vref}/" ""
+                     "    Press SPACE to stage / unstage all files in this folder."
+                     "    Press T to toggle tree / flat view.")
+    else
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            diff_cache+=("$_line")
+        done < <(get_diff "$_vref")
+    fi
     diff_cache_for=$selected
 }
 
@@ -220,9 +285,14 @@ draw() {
     (( ${#left_title} > left_w )) && left_title="${left_title:0:left_w}"
     printf '%s1;1H%s%s%-*s%s' "$CSI" "$T_HEADER_BG" "$C_BOLD" "$left_w" "$left_title" "$C_RESET"
 
-    local cur_file="${files[selected]:-<none>}"
-    local cur_st="${statuses[selected]:-  }"
-    local right_title=" Diff:  $cur_st  $cur_file "
+    local cur_file cur_st right_title _vtype_h="${view_types[selected]:-file}" _vref_h="${view_refs[selected]:-$selected}"
+    if [[ "$_vtype_h" == "folder" ]]; then
+        cur_file="${_vref_h}/" ; cur_st="  "
+        right_title=" Folder: ${cur_file} "
+    else
+        cur_file="${files[_vref_h]:-<none>}" ; cur_st="${statuses[_vref_h]:-  }"
+        right_title=" Diff:  $cur_st  $cur_file "
+    fi
     (( ${#right_title} > right_w )) && right_title="${right_title:0:right_w}"
     printf '%s1;%dH%s%s%-*s%s' "$CSI" "$right_col" "$T_HEADER_BG" "$C_BOLD" "$right_w" "$right_title" "$C_RESET"
 
@@ -232,40 +302,68 @@ draw() {
         printf '%s%d;%dH%s│%s' "$CSI" "$r" $(( left_w + 1 )) "$T_DIVIDER" "$C_RESET"
     done
 
-    # left panel: top half = file list
+    # left panel: top half = file/folder list
     local list_h=$(( rows - 2 ))
     local top_h=$(( list_h / 2 ))
     local start=0
     (( selected >= top_h )) && start=$(( selected - top_h + 1 ))
 
-    local i fi st display maxlen pad col
+    local i fi st display maxlen pad col vtype vref agg
     for ((i=0; i<top_h; i++)); do
         fi=$(( start + i ))
         printf '%s%d;1H' "$CSI" $(( i + 2 ))
-        (( fi >= ${#files[@]} )) && { printf '%*s' "$left_w" ''; continue; }
-        st="${statuses[fi]}"
-        display="${files[fi]}"
-        maxlen=$(( left_w - 4 ))
-        if (( ${#display} > maxlen )); then
-            display="…${display:$(( ${#display} - maxlen + 1 ))}"
+        if (( fi >= ${#view_items[@]} )); then
+            printf '%*s' "$left_w" ''
+            continue
         fi
-        if (( fi == selected )); then
-            pad=$(( left_w - ${#display} - 4 ))
-            (( pad < 0 )) && pad=0
-            if [[ "${st:0:1}" != ' ' && "${st:0:1}" != '?' ]]; then
+        vtype="${view_types[fi]}"
+        vref="${view_refs[fi]}"
+        if [[ "$vtype" == "folder" ]]; then
+            agg=$(folder_agg_status "$vref")
+            case "$agg" in
+                staged)   col="$T_ADDED"    ; st="S " ;;
+                mixed)    col="$T_OTHER"    ; st="~ " ;;
+                *)        col="$T_MODIFIED" ; st="  " ;;
+            esac
+            display="▼ ${vref}/"
+            maxlen=$(( left_w - 4 ))
+            if (( ${#display} > maxlen )); then
+                display="…${display:$(( ${#display} - maxlen + 1 ))}"
+            fi
+            if (( fi == selected )); then
+                pad=$(( left_w - ${#display} - 4 ))
+                (( pad < 0 )) && pad=0
                 printf '%s%s %s%s%s %*s%s' "$C_REV" "$st" "$C_BOLD" "$display" "$C_BOLD_OFF" "$pad" '' "$C_RESET"
             else
-                printf '%s%s %s %*s%s' "$C_REV" "$st" "$display" "$pad" '' "$C_RESET"
+                printf '%s%s%s %s%s%s' "$col" "$st" "$C_RESET" "$C_BOLD" "$display" "$C_RESET"
+                pad=$(( left_w - ${#display} - 3 ))
+                (( pad > 0 )) && printf '%*s' "$pad" ''
             fi
         else
-            col=$(status_color "$st")
-            if [[ "${st:0:1}" != ' ' && "${st:0:1}" != '?' ]]; then
-                printf '%s%s%s %s%s%s' "$col" "$st" "$C_RESET" "$C_BOLD" "$display" "$C_RESET"
-            else
-                printf '%s%s%s %s' "$col" "$st" "$C_RESET" "$display"
+            st="${statuses[vref]}"
+            display="${view_items[fi]}"
+            maxlen=$(( left_w - 4 ))
+            if (( ${#display} > maxlen )); then
+                display="…${display:$(( ${#display} - maxlen + 1 ))}"
             fi
-            pad=$(( left_w - ${#display} - 3 ))
-            (( pad > 0 )) && printf '%*s' "$pad" ''
+            if (( fi == selected )); then
+                pad=$(( left_w - ${#display} - 4 ))
+                (( pad < 0 )) && pad=0
+                if [[ "${st:0:1}" != ' ' && "${st:0:1}" != '?' ]]; then
+                    printf '%s%s %s%s%s %*s%s' "$C_REV" "$st" "$C_BOLD" "$display" "$C_BOLD_OFF" "$pad" '' "$C_RESET"
+                else
+                    printf '%s%s %s %*s%s' "$C_REV" "$st" "$display" "$pad" '' "$C_RESET"
+                fi
+            else
+                col=$(status_color "$st")
+                if [[ "${st:0:1}" != ' ' && "${st:0:1}" != '?' ]]; then
+                    printf '%s%s%s %s%s%s' "$col" "$st" "$C_RESET" "$C_BOLD" "$display" "$C_RESET"
+                else
+                    printf '%s%s%s %s' "$col" "$st" "$C_RESET" "$display"
+                fi
+                pad=$(( left_w - ${#display} - 3 ))
+                (( pad > 0 )) && printf '%*s' "$pad" ''
+            fi
         fi
     done
 
@@ -316,14 +414,16 @@ draw() {
 
     # bottom status bar
     printf '%s%d;1H' "$CSI" "$rows"
-    local nfiles=${#files[@]}
+    local nfiles=${#view_items[@]}
     if (( pending_discard )); then
-        local fname="${files[selected]:-}"
+        local _vref_p="${view_refs[selected]:-$selected}"
+        local fname="${files[_vref_p]:-}"
         local footer="  Discard changes to '$fname'?  y = confirm · any other key = cancel  "
         (( ${#footer} > cols )) && footer="${footer:0:cols}"
         printf '%s%s%s%-*s%s' "$T_HEADER_BG" "$C_BOLD" "$T_DIFF_DEL" "$cols" "$footer" "$C_RESET"
     else
-        local footer=" jk files · JK diff · g/G top/bottom · r refresh · e edit · d discard · q quit · $((selected+1))/$nfiles "
+        local tmode="tree" ; (( ! tree_view )) && tmode="flat"
+        local footer=" jk nav · SPACE stage · e edit · d discard · r refresh · T ${tmode} · g/G top/bot · JK diff · q quit · $((selected+1))/$nfiles "
         (( ${#footer} > cols )) && footer="${footer:0:cols}"
         printf '%s%s%-*s%s' "$T_HEADER_BG" "$C_BOLD" "$cols" "$footer" "$C_RESET"
     fi
@@ -349,6 +449,7 @@ read_key() {
 
 # main loop
 refresh_files
+build_view
 refresh_commits
 if (( ${#files[@]} == 0 )); then
     cleanup ; trap - EXIT INT TERM
@@ -362,8 +463,9 @@ while :; do
 
     if (( pending_discard )); then
         case "$key" in
-            y|Y)             f="${files[selected]}"
-                             st="${statuses[selected]}"
+            y|Y)             _vref_d="${view_refs[selected]:-$selected}"
+                             f="${files[_vref_d]}"
+                             st="${statuses[_vref_d]}"
                              if [[ "$st" == '??' ]]; then
                                  rm -f -- "$f"
                              else
@@ -372,51 +474,74 @@ while :; do
                              fi
                              pending_discard=0
                              refresh_files
+                             build_view
                              refresh_commits
-                             (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
+                             (( selected >= ${#view_items[@]} )) && selected=$(( ${#view_items[@]} - 1 ))
                              (( selected < 0 )) && selected=0 ;;
             *)               pending_discard=0 ;;
         esac
     else
         case "$key" in
             q|Q|$'\e')       break ;;
-            $'\e[A'|k)       (( selected > 0 ))                && { ((selected--)); scroll=0; } ;;
-            $'\e[B'|j)       (( selected < ${#files[@]} - 1 )) && { ((selected++)); scroll=0; } ;;
+            $'\e[A'|k)       (( selected > 0 ))                     && { ((selected--)); scroll=0; } ;;
+            $'\e[B'|j)       (( selected < ${#view_items[@]} - 1 )) && { ((selected++)); scroll=0; } ;;
             g)               selected=0 ; scroll=0 ;;
-            G)               selected=$(( ${#files[@]} - 1 )) ; scroll=0 ;;
+            G)               selected=$(( ${#view_items[@]} - 1 )) ; scroll=0 ;;
             r|R)             refresh_files
+                             build_view
                              refresh_commits
                              (( ${#files[@]} == 0 )) && break
-                             (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
+                             (( selected >= ${#view_items[@]} )) && selected=$(( ${#view_items[@]} - 1 ))
+                             (( selected < 0 )) && selected=0
+                             scroll=0 ;;
+            t|T)             tree_view=$(( 1 - tree_view ))
+                             build_view
+                             (( selected >= ${#view_items[@]} )) && selected=$(( ${#view_items[@]} - 1 ))
                              (( selected < 0 )) && selected=0
                              scroll=0 ;;
             J|$'\e[6~')      ((scroll++)) ;;
             K|$'\e[5~')      (( scroll > 0 )) && ((scroll--)) ;;
-            ' ')             x="${statuses[selected]:0:1}"
-                             f="${files[selected]}"
-                             if [[ "$x" == ' ' || "$x" == '?' ]]; then
-                                 git add -- "$f"
+            ' ')             _vtype="${view_types[selected]:-file}"
+                             _vref="${view_refs[selected]:-$selected}"
+                             if [[ "$_vtype" == "folder" ]]; then
+                                 _dir="$_vref" ; _do_stage=0
+                                 for (( _fi=0; _fi<${#files[@]}; _fi++ )); do
+                                     if [[ "${files[_fi]}" == "$_dir/"* && "${files[_fi]}" != "$_dir/"*"/"* ]]; then
+                                         _fx="${statuses[_fi]:0:1}"
+                                         if [[ "$_fx" == ' ' || "$_fx" == '?' ]]; then _do_stage=1 ; break ; fi
+                                     fi
+                                 done
+                                 if (( _do_stage )); then git add -- "$_dir/" ; else git restore --staged -- "$_dir/" ; fi
                              else
-                                 git restore --staged -- "$f"
+                                 x="${statuses[_vref]:0:1}" ; f="${files[_vref]}"
+                                 if [[ "$x" == ' ' || "$x" == '?' ]]; then git add -- "$f" ; else git restore --staged -- "$f" ; fi
                              fi
                              refresh_files
+                             build_view
                              refresh_commits
-                             (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
+                             (( selected >= ${#view_items[@]} )) && selected=$(( ${#view_items[@]} - 1 ))
                              (( selected < 0 )) && selected=0 ;;
-            e|E)             if (( ${#files[@]} > 0 )); then
-                                 f="${files[selected]}"
-                                 cleanup
-                                 ${EDITOR:-vi} -- "$f"
-                                 stty -echo -icanon time 0 min 1
-                                 printf '%s?1049h' "$CSI"
-                                 printf '%s?25l'   "$CSI"
-                                 refresh_files
-                                 refresh_commits
-                                 (( ${#files[@]} == 0 )) && break
-                                 (( selected >= ${#files[@]} )) && selected=$(( ${#files[@]} - 1 ))
-                                 (( selected < 0 )) && selected=0
+            e|E)             if (( ${#view_items[@]} > 0 )); then
+                                 _vtype="${view_types[selected]:-file}"
+                                 if [[ "$_vtype" == "file" ]]; then
+                                     f="${files[${view_refs[selected]}]}"
+                                     cleanup
+                                     ${EDITOR:-vi} -- "$f"
+                                     stty -echo -icanon time 0 min 1
+                                     printf '%s?1049h' "$CSI"
+                                     printf '%s?25l'   "$CSI"
+                                     refresh_files
+                                     build_view
+                                     refresh_commits
+                                     (( ${#files[@]} == 0 )) && break
+                                     (( selected >= ${#view_items[@]} )) && selected=$(( ${#view_items[@]} - 1 ))
+                                     (( selected < 0 )) && selected=0
+                                 fi
                              fi ;;
-            d|D)             (( ${#files[@]} > 0 )) && pending_discard=1 ;;
+            d|D)             if (( ${#view_items[@]} > 0 )); then
+                                 _vtype="${view_types[selected]:-file}"
+                                 [[ "$_vtype" == "file" ]] && pending_discard=1
+                             fi ;;
         esac
     fi
     REDRAW=1
