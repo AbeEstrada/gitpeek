@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
-# gitpeek — a tiny lazygit inspired diff viewer, pure bash + git only.
+# gitpeek: a tiny lazygit inspired diff viewer.
+# Needs bash 3.2+, git and stty. No other external tools.
 
 set -u
 
+if [[ ! -t 0 || ! -t 1 ]]; then
+    echo "gitpeek needs an interactive terminal" >&2
+    exit 1
+fi
+
 # terminal escapes
 ESC=$'\033' ; CSI="${ESC}["
+TAB=$'\t'   ; NL=$'\n'
 C_RESET="${CSI}0m"  ; C_BOLD="${CSI}1m"  ; C_BOLD_OFF="${CSI}22m"  ; C_DIM="${CSI}2m"  ; C_REV="${CSI}7m"
 C_RED="${CSI}31m"   ; C_GREEN="${CSI}32m" ; C_YEL="${CSI}33m"
 C_BLUE="${CSI}34m"  ; C_MAG="${CSI}35m"   ; C_CYAN="${CSI}36m"
@@ -67,231 +74,430 @@ else
     T_COMMIT="$C_WHITE"
 fi
 
-# must be inside a git worktree
-if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    echo "not inside a git repository" >&2
-    exit 1
+# bash 4+ accepts fractional read timeouts, 3.2 only whole seconds.
+# POLL_T: how long to wait for a key before checking for a resize.
+# ESC_T:  how long to wait for the rest of an escape sequence.
+if (( BASH_VERSINFO[0] >= 4 )); then
+    POLL_T=0.25 ; ESC_T=0.1
+else
+    POLL_T=1 ; ESC_T=1
 fi
-
-# without a terminal, read hits EOF instantly and the loop would redraw forever
-[[ -t 0 && -t 1 ]] || { echo "gitpeek needs an interactive terminal" >&2; exit 1; }
-
-GIT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
-cd "$GIT_ROOT" || { echo "cannot cd to repository root" >&2; exit 1; }
-
-STTY_ORIG=$(stty -g)
-term_enter() {
-    stty -echo -icanon
-    printf '%s?1049h' "$CSI"   # enter alternate screen
-    printf '%s?25l'   "$CSI"   # hide cursor
-    printf '%s?7l'    "$CSI"   # no autowrap: an overlong line clips instead of spilling into the next row
-}
-cleanup() {
-    printf '%s?7h'    "$CSI"   # autowrap back on
-    printf '%s?25h'   "$CSI"   # show cursor
-    printf '%s?1049l' "$CSI"   # leave alternate screen
-    stty "$STTY_ORIG" 2>/dev/null
-}
-
-REDRAW=1
+MAX_DIFF_LINES="${GITPEEK_MAX_DIFF_LINES:-5000}"
 
 # state
 selected=0
 scroll=0
-files=()
-statuses=()
+files=()        # path of every changed entry
+statuses=()     # two letter porcelain status per entry
+origs=()        # original path for renames/copies, else empty
+fdir=()         # parent directory per entry ('' for the repo root)
+fname=()        # basename per entry
 diff_cache=()
+diff_kind=()    # one letter per diff line, used for coloring
 diff_cache_for=-1
 pending_discard=0
-commits_cache=()
+discard_prompt=''
+commits_hash=() # short commit id per row
+commits_subj=() # commit subject per row
+commits_col=()  # commit id color per row (red = local/unpushed, green = on remote)
+branch_label=''
+branch_unpushed=0
 tree_view=1
-view_items=()
-view_types=()
-view_refs=()
+view_items=()   # text shown in the list
+view_types=()   # "file" or "folder"
+view_refs=()    # index into files[] or the directory name
+view_st=()      # status text per row
+view_col=()     # status color per row
+view_bold=()    # 1 = show the name in bold
+key=''
+msg=''
+sel_key=''
+EXIT_MSG=''
+STTY_ORIG=''
+REDRAW=1
+RESIZED=1
+ROWS=24
+COLS=80
+PAGE=1
+BLANKS=''
+
+# terminal setup and teardown
+leave_tui() {
+    printf '%s?2004l%s?7h%s?25h%s?1049l' "$CSI" "$CSI" "$CSI" "$CSI"
+    [[ -n "$STTY_ORIG" ]] && stty "$STTY_ORIG" 2>/dev/null
+}
+enter_tui() {
+    stty -echo -icanon min 1 time 0
+    # alternate screen, hide cursor, no autowrap, bracketed paste
+    printf '%s?1049h%s?25l%s?7l%s?2004h' "$CSI" "$CSI" "$CSI" "$CSI"
+    RESIZED=1 ; REDRAW=1
+}
+cleanup() {
+    leave_tui
+    [[ -n "$EXIT_MSG" ]] && printf '%s\n' "$EXIT_MSG"
+    return 0
+}
+get_size() {
+    local sz r c
+    sz=$(stty size 2>/dev/null)
+    r="${sz%% *}" ; c="${sz##* }"
+    case "$r" in ''|*[!0-9]*) r=24 ;; esac
+    case "$c" in ''|*[!0-9]*) c=80 ;; esac
+    (( r > 0 )) || r=24
+    (( c > 0 )) || c=80
+    ROWS=$r ; COLS=$c
+    printf -v BLANKS '%*s' "$COLS" ''
+}
+
+# git helpers
+has_head() { git rev-parse -q --verify HEAD >/dev/null 2>&1 ; }
+
+# Run git quietly. On failure keep the first line of its output for the footer.
+run_git() {
+    local out
+    out=$(git "$@" 2>&1) && return 0
+    out="${out%%"$NL"*}"
+    msg="${out:-git $1 failed}"
+    return 1
+}
+
+unstage_paths() {
+    if has_head; then
+        run_git reset -q HEAD -- "$@"
+    else
+        run_git rm -q --cached -- "$@"
+    fi
+}
 
 refresh_files() {
-    files=() ; statuses=()
-    local entry path
-    # -z: NUL separated and never C-quoted, so café.md stays café.md
-    # -uall: untracked files one by one, honoring .gitignore
+    files=() ; statuses=() ; origs=() ; fdir=() ; fname=()
+    local entry st path orig p
     while IFS= read -r -d '' entry; do
-        path="${entry:3}"
-        statuses+=("${entry:0:2}") ; files+=("${path%/}")   # nested repos come back as "dir/"
-        case "${entry:0:2}" in *R*|*C*) IFS= read -r -d '' entry ;; esac   # skip the rename source path
-    done < <(git status --porcelain -z -uall 2>/dev/null)
+        st="${entry:0:2}" ; path="${entry:3}" ; orig=''
+        # renames and copies carry the original path as an extra NUL field
+        if [[ "$st" == *[RC]* ]]; then
+            IFS= read -r -d '' orig
+        fi
+        [[ -z "$path" ]] && continue
+        statuses+=("$st") ; files+=("$path") ; origs+=("$orig")
+        p="${path%/}"
+        if [[ "$p" == */* ]]; then fdir+=("${p%/*}") ; else fdir+=("") ; fi
+        if [[ "$path" == */ ]]; then fname+=("${p##*/}/") ; else fname+=("${p##*/}") ; fi
+    done < <(git status --porcelain -z --untracked-files=all 2>/dev/null)
     diff_cache_for=-1
+}
+
+# Append one file row to the view. $1 = index into files[], $2 = text to show.
+add_file_row() {
+    local st="${statuses[$1]}" x col
+    x="${st:0:1}"
+    case "$st" in
+        \?\?) col="$T_UNTRACKED" ;;
+        *U*)  col="$T_DELETED"   ;;   # unmerged
+        *M*)  col="$T_MODIFIED"  ;;
+        *A*)  col="$T_ADDED"     ;;
+        *D*)  col="$T_DELETED"   ;;
+        *R*)  col="$T_RENAMED"   ;;
+        *)    col="$T_OTHER"     ;;
+    esac
+    view_items+=("${2//[[:cntrl:]]/?}") ; view_types+=("file") ; view_refs+=("$1")
+    view_st+=("$st") ; view_col+=("$col")
+    if [[ "$x" != ' ' && "$x" != '?' ]]; then view_bold+=(1) ; else view_bold+=(0) ; fi
 }
 
 # Rebuild the view arrays from files[]/statuses[].
-# tree_view=1: group files under their immediate parent directory folder rows.
+# tree_view=1: group files under their immediate parent directory.
 # tree_view=0: flat list mirroring files[] directly.
 build_view() {
     view_items=() ; view_types=() ; view_refs=()
-    if (( ! tree_view )); then
-        local _i
-        for (( _i=0; _i<${#files[@]}; _i++ )); do
-            view_items+=("${files[_i]}") ; view_types+=("file") ; view_refs+=("$_i")
-        done
-        diff_cache_for=-1 ; return
-    fi
-    local _i _f _dir _seen=$'\n' _j
-    # root-level files (no slash in path) come first
-    for (( _i=0; _i<${#files[@]}; _i++ )); do
-        _f="${files[_i]}"
-        if [[ "$_f" != */* ]]; then
-            view_items+=("$_f") ; view_types+=("file") ; view_refs+=("$_i")
-        fi
-    done
-    # then files grouped by immediate parent directory
-    for (( _i=0; _i<${#files[@]}; _i++ )); do
-        _f="${files[_i]}"
-        [[ "$_f" != */* ]] && continue
-        _dir="${_f%/*}"
-        case "$_seen" in
-            *$'\n'"$_dir"$'\n'*) ;;
-            *)
-                _seen="${_seen}${_dir}"$'\n'
-                view_items+=("${_dir}/") ; view_types+=("folder") ; view_refs+=("$_dir")
-                for (( _j=0; _j<${#files[@]}; _j++ )); do
-                    # only direct children of _dir (not deeper subdirectories)
-                    if [[ "${files[_j]}" == "$_dir/"* && "${files[_j]}" != "$_dir/"*"/"* ]]; then
-                        view_items+=("  ${files[_j]##*/}") ; view_types+=("file") ; view_refs+=("$_j")
-                    fi
-                done ;;
-        esac
-    done
+    view_st=() ; view_col=() ; view_bold=()
     diff_cache_for=-1
-}
-
-# Identity of view row $1 that survives a refresh, in REPLY: "d:<folder>" or "f:<file path>".
-row_id() {
-    if [[ "${view_types[$1]:-}" == "folder" ]]; then REPLY="d:${view_refs[$1]}"
-    else REPLY="f:${files[${view_refs[$1]:-0}]:-}" ; fi
-}
-
-# Re-read git state and keep the cursor on the same file or folder (staging an
-# untracked file moves it in git's order). Fails once nothing is left to show.
-reload() {
-    local want _i
-    row_id "$selected" ; want="$REPLY"
-    refresh_files
-    build_view
-    for (( _i=0; _i<${#view_items[@]}; _i++ )); do
-        row_id "$_i"
-        [[ "$REPLY" == "$want" ]] && { selected=$_i ; break ; }
-    done
-    (( selected >= ${#view_items[@]} )) && selected=$(( ${#view_items[@]} - 1 ))
-    (( selected < 0 )) && selected=0
-    (( ${#files[@]} > 0 ))
-}
-
-# True while an entry still has something to stage: worktree-only, untracked, or an unresolved conflict.
-is_unstaged() {
-    [[ "${1:0:1}" == ' ' || "${1:0:1}" == '?' || "$1" == *U* || "$1" == AA || "$1" == DD ]]
-}
-
-# Returns "staged", "mixed", or "unstaged" for a directory's direct children.
-folder_agg_status() {
-    local _dir="$1" _hs=0 _hu=0 _i
-    for (( _i=0; _i<${#files[@]}; _i++ )); do
-        if [[ "${files[_i]}" == "$_dir/"* && "${files[_i]}" != "$_dir/"*"/"* ]]; then
-            if is_unstaged "${statuses[_i]}"; then _hu=1 ; else _hs=1 ; fi
+    local n=${#files[@]} i j dir slot hs hu x y
+    if (( ! tree_view )); then
+        for (( i=0; i<n; i++ )); do
+            add_file_row "$i" "${files[i]}"
+        done
+        return
+    fi
+    local -a placed ; placed=()
+    # root level entries come first
+    for (( i=0; i<n; i++ )); do
+        if [[ -z "${fdir[i]}" ]]; then
+            add_file_row "$i" "${fname[i]}" ; placed[i]=1
         fi
     done
-    (( _hs && _hu )) && { printf 'mixed' ; return ; }
-    (( _hs ))        && { printf 'staged' ; return ; }
-    printf 'unstaged'
+    # then one folder row per directory, followed by its direct children
+    for (( i=0; i<n; i++ )); do
+        [[ -n "${placed[i]:-}" ]] && continue
+        dir="${fdir[i]}"
+        slot=${#view_items[@]}
+        view_items+=("▼ ${dir//[[:cntrl:]]/?}/") ; view_types+=("folder") ; view_refs+=("$dir")
+        view_st+=("  ") ; view_col+=("$T_MODIFIED") ; view_bold+=(1)
+        hs=0 ; hu=0
+        for (( j=i; j<n; j++ )); do
+            [[ -n "${placed[j]:-}" || "${fdir[j]}" != "$dir" ]] && continue
+            placed[j]=1
+            add_file_row "$j" "  ${fname[j]}"
+            x="${statuses[j]:0:1}" ; y="${statuses[j]:1:1}"
+            [[ "$x" != ' ' && "$x" != '?' ]] && hs=1
+            [[ "$y" != ' ' ]] && hu=1
+        done
+        if (( hs && ! hu )); then
+            view_st[slot]="S " ; view_col[slot]="$T_ADDED"     # fully staged
+        elif (( hs && hu )); then
+            view_st[slot]="~ " ; view_col[slot]="$T_OTHER"     # mixed
+        fi
+    done
+}
+
+# Selection is tracked by path, so it survives refreshes and view toggles.
+remember_selection() {
+    sel_key=''
+    (( ${#view_items[@]} == 0 )) && return
+    if [[ "${view_types[selected]}" == folder ]]; then
+        sel_key="d:${view_refs[selected]}"
+    else
+        sel_key="f:${files[${view_refs[selected]}]}"
+    fi
+}
+restore_selection() {
+    local n=${#view_items[@]} i k
+    if [[ -n "$sel_key" ]]; then
+        for (( i=0; i<n; i++ )); do
+            if [[ "${view_types[i]}" == folder ]]; then
+                k="d:${view_refs[i]}"
+            else
+                k="f:${files[${view_refs[i]}]}"
+            fi
+            if [[ "$k" == "$sel_key" ]]; then selected=$i ; return ; fi
+        done
+    fi
+    (( selected >= n )) && selected=$(( n - 1 ))
+    (( selected < 0 )) && selected=0
+}
+
+# Re-read the working tree. Returns 1 when there is nothing left to show.
+reload() {
+    remember_selection
+    refresh_files
+    if (( ${#files[@]} == 0 )); then
+        EXIT_MSG="working tree is clean, nothing left to show"
+        return 1
+    fi
+    build_view
+    restore_selection
+    return 0
 }
 
 refresh_commits() {
-    commits_cache=()
-    local base _line
-    base=$(git show-branch -a 2>/dev/null \
-        | grep '\*' \
-        | grep -v "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" \
-        | head -n1 \
-        | sed 's/.*\[\([^]~^]*\).*/\1/')
-    # base is a branch name, and those may contain ; | $ ( ): pass it as one argument, never eval it
-    while IFS= read -r _line || [[ -n "$_line" ]]; do
-        [[ -z "$_line" ]] && continue
-        commits_cache+=("$_line")
-    done < <(if [[ -n "$base" ]]; then
-                 git log "${base}..HEAD" --oneline --no-decorate
-             else
-                 git log --oneline --no-decorate -20
-             fi 2>/dev/null)
-}
-
-status_color() {
-    case "$1" in
-        \?\?) printf '%s' "$T_UNTRACKED" ;;   # untracked
-        *M*)  printf '%s' "$T_MODIFIED"  ;;   # modified
-        *A*)  printf '%s' "$T_ADDED"     ;;   # added
-        *D*)  printf '%s' "$T_DELETED"   ;;   # deleted
-        *R*)  printf '%s' "$T_RENAMED"   ;;   # renamed
-        *)    printf '%s' "$T_OTHER"     ;;
+    commits_hash=() ; commits_subj=() ; commits_col=()
+    branch_unpushed=0
+    local cur_branch head origin_head default_branch is_default=0 base='' ref unpushed='' line sha hash subj col
+    cur_branch=$(git symbolic-ref -q --short HEAD 2>/dev/null)
+    if [[ -n "$cur_branch" ]]; then
+        branch_label="$cur_branch"
+    else
+        branch_label="$(git rev-parse --short HEAD 2>/dev/null) (detached)"
+    fi
+    head=$(git rev-parse -q --verify HEAD 2>/dev/null) || head=''
+    if [[ -z "$head" ]]; then
+        branch_unpushed=1
+        return
+    fi
+    unpushed=$(git rev-list -n 200 HEAD --not --remotes 2>/dev/null)
+    if [[ -n "$unpushed" ]]; then
+        unpushed="${NL}${unpushed}${NL}"
+        branch_unpushed=1
+    elif [[ -n "$cur_branch" ]] && \
+         ! git rev-parse -q --verify '@{u}' >/dev/null 2>&1 && \
+         [[ -z "$(git for-each-ref --count=1 "refs/remotes/*/${cur_branch}" 2>/dev/null)" ]]; then
+        branch_unpushed=1
+    fi
+    origin_head=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)
+    default_branch="${origin_head#*/}"
+    case "$cur_branch" in
+        main|master) is_default=1 ;;
+        *) [[ -n "$default_branch" && "$cur_branch" == "$default_branch" ]] && is_default=1 ;;
     esac
+    # on a feature branch show commits since leaving the main line; on the default branch show the last 20
+    if (( ! is_default )); then
+        for ref in "$origin_head" origin/main origin/master main master; do
+            [[ -n "$ref" ]] || continue
+            git rev-parse -q --verify "${ref}^{commit}" >/dev/null 2>&1 || continue
+            base=$(git merge-base HEAD "$ref" 2>/dev/null) && break
+            base=''
+        done
+    fi
+    local -a args
+    args=(log --format='%H %h %s')
+    if [[ -n "$base" && "$base" != "$head" ]]; then
+        args+=(-n 200 "${base}..HEAD")
+    else
+        args+=(-n 20)
+    fi
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        sha="${line%% *}"
+        line="${line#* }"
+        hash="${line%% *}"
+        subj="${line#* }"
+        [[ "$subj" == "$line" ]] && subj=''
+        if [[ "$unpushed" == *"${NL}${sha}${NL}"* ]]; then
+            col="$T_DIFF_DEL"
+        else
+            col="$T_DIFF_ADD"
+        fi
+        commits_hash+=("$hash")
+        commits_subj+=("${subj//[[:cntrl:]]/ }")
+        commits_col+=("$col")
+    done < <(git "${args[@]}" 2>/dev/null)
 }
 
 get_diff() {
     local idx="$1"
-    (( idx < 0 || idx >= ${#files[@]} )) && { echo "(no changes)"; return; }
-    local file="${files[idx]}" st="${statuses[idx]}"
-    # --no-ext-diff: a configured diff.external (difftastic etc.) would replace the unified diff we parse
+    local file="${files[idx]}" st="${statuses[idx]}" orig="${origs[idx]}"
+    local x="${st:0:1}" y="${st:1:1}"
+    if [[ "$file" == */ ]]; then
+        printf '%s\n' "(untracked directory, probably a nested git repository)"
+        return
+    fi
     if [[ "$st" == '??' ]]; then
         # untracked: diff against nothing so the whole file shows as additions
         git diff --no-index --no-color --no-ext-diff -- /dev/null "$file" 2>/dev/null
-    else
-        # show staged and unstaged together
-        git diff --cached --no-color --no-ext-diff -- "$file" 2>/dev/null
-        git diff          --no-color --no-ext-diff -- "$file" 2>/dev/null
+        return
+    fi
+    local -a paths
+    paths=("$file")
+    [[ -n "$orig" ]] && paths+=("$orig")
+    local has_staged=0 has_unstaged=0
+    [[ "$x" != ' ' ]] && has_staged=1
+    [[ "$y" != ' ' ]] && has_unstaged=1
+    if (( has_staged )); then
+        (( has_unstaged )) && printf '%s\n' "=== staged ==="
+        git diff --cached --no-color --no-ext-diff -M -- "${paths[@]}" 2>/dev/null
+    fi
+    if (( has_unstaged )); then
+        (( has_staged )) && printf '%s\n' "" "=== not staged ==="
+        git diff --no-color --no-ext-diff -- "${paths[@]}" 2>/dev/null
     fi
 }
 
+# Line kinds: l label, m meta, h file header, u hunk header, a added, d deleted, c context.
 rebuild_diff_cache() {
-    diff_cache=()
-    local _line _vtype="${view_types[selected]:-file}" _vref="${view_refs[selected]:-$selected}"
-    if [[ "$_vtype" == "folder" ]]; then
-        diff_cache+=("" "    ▼ ${_vref}/" ""
-                     "    Press SPACE to stage / unstage all files in this folder."
-                     "    Press T to toggle tree / flat view.")
-    else
-        while IFS= read -r _line || [[ -n "$_line" ]]; do
-            # shortcut: stops at 3000 lines since bash 3.2 reads pipes a byte at a time; raise it if huge diffs matter
-            if (( ${#diff_cache[@]} >= 3000 )); then diff_cache+=("… diff truncated at 3000 lines") ; break ; fi
-            diff_cache+=("${_line//$'\t'/    }")   # a raw tab jumps over cells without repainting them
-        done < <(get_diff "$_vref")
-    fi
+    diff_cache=() ; diff_kind=()
     diff_cache_for=$selected
+    (( ${#view_items[@]} == 0 )) && return
+    if [[ "${view_types[selected]}" == folder ]]; then
+        diff_cache=("" "    ▼ ${view_refs[selected]}/" ""
+                    "    Press SPACE to stage / unstage the files listed in this folder."
+                    "    Press T to toggle tree / flat view.")
+        diff_kind=(c c c c c)
+        return
+    fi
+    local line kind in_hunk=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            '=== '*)  kind=l ; in_hunk=0 ;;
+            'diff '*) kind=m ; in_hunk=0 ;;
+            '@@'*)    kind=u ; in_hunk=1 ;;
+            *)  if (( in_hunk )); then
+                    case "$line" in
+                        '+'*) kind=a ;;
+                        '-'*) kind=d ;;
+                        *)    kind=c ;;
+                    esac
+                else
+                    case "$line" in
+                        '+++ '*|'--- '*) kind=h ;;
+                        *)               kind=m ;;
+                    esac
+                fi ;;
+        esac
+        diff_cache+=("$line") ; diff_kind+=("$kind")
+        if (( ${#diff_cache[@]} >= MAX_DIFF_LINES )); then
+            diff_cache+=("... diff truncated at $MAX_DIFF_LINES lines ...") ; diff_kind+=(l)
+            break
+        fi
+    done < <(get_diff "${view_refs[selected]}")
+    if (( ${#diff_cache[@]} == 0 )); then
+        diff_cache=("(no textual changes)") ; diff_kind=(m)
+    fi
 }
 
-colorize() {
-    local l="$1"
-    case "$l" in
-        '+++ '*|'--- '*)     printf '%s%s%s' "$T_DIFF_HDR"  "$l" "$C_RESET" ;;
-        '+'*)                printf '%s%s%s' "$T_DIFF_ADD"  "$l" "$C_RESET" ;;
-        '-'*)                printf '%s%s%s' "$T_DIFF_DEL"  "$l" "$C_RESET" ;;
-        '@@'*)               printf '%s%s%s' "$T_DIFF_HUNK" "$l" "$C_RESET" ;;
-        'diff '*|'index '*)  printf '%s%s%s' "$T_DIFF_META" "$l" "$C_RESET" ;;
-        *)                   printf '%s' "$l" ;;
+# SPACE: stage when anything is unstaged, otherwise unstage.
+# On a folder row this acts on the direct children shown under it.
+toggle_stage() {
+    (( ${#view_items[@]} == 0 )) && return
+    local n=${#files[@]} i dir want_stage=0
+    local -a paths
+    paths=()
+    if [[ "${view_types[selected]}" == folder ]]; then
+        dir="${view_refs[selected]}"
+        for (( i=0; i<n; i++ )); do
+            [[ "${fdir[i]}" == "$dir" && "${statuses[i]:1:1}" != ' ' ]] && want_stage=1
+        done
+        for (( i=0; i<n; i++ )); do
+            [[ "${fdir[i]}" == "$dir" ]] || continue
+            if (( want_stage )); then
+                [[ "${statuses[i]:1:1}" != ' ' ]] && paths+=("${files[i]}")
+            else
+                paths+=("${files[i]}")
+                [[ -n "${origs[i]}" ]] && paths+=("${origs[i]}")
+            fi
+        done
+    else
+        i="${view_refs[selected]}"
+        paths=("${files[i]}")
+        if [[ "${statuses[i]:1:1}" != ' ' ]]; then
+            want_stage=1
+        elif [[ -n "${origs[i]}" ]]; then
+            paths+=("${origs[i]}")
+        fi
+    fi
+    (( ${#paths[@]} == 0 )) && return
+    if (( want_stage )); then
+        run_git add -- "${paths[@]}"
+    else
+        unstage_paths "${paths[@]}"
+    fi
+}
+
+# Throw away every change to one entry. $1 = index into files[].
+discard_file() {
+    local i="$1"
+    local f="${files[i]}" st="${statuses[i]}" o="${origs[i]}"
+    local x="${st:0:1}"
+    if [[ "$st" == '??' ]]; then
+        rm -f -- "$f" 2>/dev/null || msg="could not delete $f"
+        return
+    fi
+    if ! has_head; then
+        # no commits yet: everything tracked is a new file
+        run_git rm -q --cached -f -- "$f" && rm -f -- "$f" 2>/dev/null
+        return
+    fi
+    case "$x" in
+        R)   # undo the rename: restore the old path, drop the new one
+             run_git reset -q HEAD -- "$f" "$o" && run_git checkout -- "$o" && rm -f -- "$f" 2>/dev/null ;;
+        A|C) run_git reset -q HEAD -- "$f" && rm -f -- "$f" 2>/dev/null ;;
+        *)   if [[ "$x" != ' ' ]]; then
+                 run_git reset -q HEAD -- "$f" || return
+             fi
+             run_git checkout -- "$f" ;;
     esac
 }
 
-# Header/footer bar at the cursor. Pads by characters: bash 3.2's printf pads %-*s by
-# bytes, so ·, ▼ or é in the text left the bar short.
-bar() {
-    local t="${2:0:$1}"
-    printf '%s%s%s%s%*s%s' "$T_HEADER_BG" "$C_BOLD" "${3:-}" "$t" $(( $1 - ${#t} )) '' "$C_RESET"
-}
-
-# drawing
+# drawing: the whole frame is built in one string and written once
 draw() {
-    local rows cols
-    rows=$(tput lines) ; cols=$(tput cols)
+    local out=''
+    if (( RESIZED )); then
+        get_size ; RESIZED=0
+        out="${CSI}2J"
+    fi
+    local rows=$ROWS cols=$COLS
 
     if (( cols < 40 || rows < 10 )); then
-        printf '%sH%s2J' "$CSI" "$CSI"
-        printf 'terminal too small (need at least 40x10)\n'
+        printf '%s2J%sH%s' "$CSI" "$CSI" 'terminal too small (need at least 40x10)'
         return
     fi
 
@@ -301,116 +507,88 @@ draw() {
     (( left_w > 48 )) && left_w=48
     local right_col=$(( left_w + 2 ))
     local right_w=$(( cols - left_w - 1 ))
+    local nview=${#view_items[@]}
+    local i t pad
 
-    printf '%sH' "$CSI"
-
-    # current branch (or short sha if detached)
-    local branch
-    branch=$(git branch --show-current 2>/dev/null)
-    [[ -z "$branch" ]] && branch="$(git rev-parse --short HEAD 2>/dev/null) (detached)"
-
-    # panel headers
-    printf '%s1;1H' "$CSI" ; bar "$left_w" " Branch: $branch "
-
-    local cur_file cur_st right_title _vtype_h="${view_types[selected]:-file}" _vref_h="${view_refs[selected]:-$selected}"
-    if [[ "$_vtype_h" == "folder" ]]; then
-        cur_file="${_vref_h}/" ; cur_st="  "
-        right_title=" Folder: ${cur_file} "
-    else
-        cur_file="${files[_vref_h]:-<none>}" ; cur_st="${statuses[_vref_h]:-  }"
-        right_title=" Diff:  $cur_st  $cur_file "
+    # header row
+    local bprefix=" Branch: "
+    local bname="${branch_label:0:$(( left_w - ${#bprefix} ))}"
+    local bpad=$(( left_w - ${#bprefix} - ${#bname} ))
+    (( bpad < 0 )) && bpad=0
+    local right_title=" Diff "
+    if (( nview > 0 )); then
+        if [[ "${view_types[selected]}" == folder ]]; then
+            right_title=" Folder: ${view_refs[selected]}/ "
+        else
+            t="${view_refs[selected]}"
+            right_title=" Diff:  ${statuses[t]}  ${files[t]} "
+        fi
     fi
-    printf '%s1;%dH' "$CSI" "$right_col" ; bar "$right_w" "$right_title"
+    right_title="${right_title//[[:cntrl:]]/?}"
+    right_title="${right_title:0:right_w}"
+    if (( branch_unpushed )); then
+        out+="${CSI}1;1H${T_HEADER_BG}${C_BOLD}${bprefix}${T_DIFF_DEL}${bname}${C_RESET}${T_HEADER_BG}${C_BOLD}${BLANKS:0:bpad}"
+    else
+        out+="${CSI}1;1H${T_HEADER_BG}${C_BOLD}${bprefix}${bname}${BLANKS:0:bpad}"
+    fi
+    out+=" ${right_title}${BLANKS:0:$(( right_w - ${#right_title} ))}${C_RESET}"
 
-    # vertical divider
-    local r
-    for ((r=2; r<=rows-1; r++)); do
-        printf '%s%d;%dH%s│%s' "$CSI" "$r" $(( left_w + 1 )) "$T_DIVIDER" "$C_RESET"
-    done
-
-    # left panel: top half = file/folder list
+    # left panel, top half: file / folder list
     local list_h=$(( rows - 2 ))
     local top_h=$(( list_h / 2 ))
     local start=0
     (( selected >= top_h )) && start=$(( selected - top_h + 1 ))
-
-    local i fi st display maxlen pad col vtype vref agg
-    for ((i=0; i<top_h; i++)); do
-        fi=$(( start + i ))
-        printf '%s%d;1H' "$CSI" $(( i + 2 ))
-        if (( fi >= ${#view_items[@]} )); then
-            printf '%*s' "$left_w" ''
+    local row display st bold maxlen=$(( left_w - 4 ))
+    for (( i=0; i<top_h; i++ )); do
+        row=$(( start + i ))
+        out+="${CSI}$(( i + 2 ));1H"
+        if (( row >= nview )); then
+            out+="${BLANKS:0:left_w}"
             continue
         fi
-        vtype="${view_types[fi]}"
-        vref="${view_refs[fi]}"
-        if [[ "$vtype" == "folder" ]]; then
-            agg=$(folder_agg_status "$vref")
-            case "$agg" in
-                staged)   col="$T_ADDED"    ; st="S " ;;
-                mixed)    col="$T_OTHER"    ; st="~ " ;;
-                *)        col="$T_MODIFIED" ; st="  " ;;
-            esac
-            display="▼ ${vref}/"
-            maxlen=$(( left_w - 4 ))
-            if (( ${#display} > maxlen )); then
-                display="…${display:$(( ${#display} - maxlen + 1 ))}"
-            fi
-            if (( fi == selected )); then
-                pad=$(( left_w - ${#display} - 4 ))
-                (( pad < 0 )) && pad=0
-                printf '%s%s %s%s%s %*s%s' "$C_REV" "$st" "$C_BOLD" "$display" "$C_BOLD_OFF" "$pad" '' "$C_RESET"
-            else
-                printf '%s%s%s %s%s%s' "$col" "$st" "$C_RESET" "$C_BOLD" "$display" "$C_RESET"
-                pad=$(( left_w - ${#display} - 3 ))
-                (( pad > 0 )) && printf '%*s' "$pad" ''
-            fi
+        st="${view_st[row]}"
+        display="${view_items[row]}"
+        if (( ${#display} > maxlen )); then
+            display="…${display:$(( ${#display} - maxlen + 1 ))}"
+        fi
+        pad=$(( left_w - ${#display} - 3 ))
+        (( pad < 0 )) && pad=0
+        bold=''
+        (( view_bold[row] )) && bold="$C_BOLD"
+        if (( row == selected )); then
+            out+="${C_REV}${st} ${bold}${display}${C_BOLD_OFF}${BLANKS:0:pad}${C_RESET}"
         else
-            st="${statuses[vref]}"
-            display="${view_items[fi]}"
-            maxlen=$(( left_w - 4 ))
-            if (( ${#display} > maxlen )); then
-                display="…${display:$(( ${#display} - maxlen + 1 ))}"
-            fi
-            if (( fi == selected )); then
-                pad=$(( left_w - ${#display} - 4 ))
-                (( pad < 0 )) && pad=0
-                if ! is_unstaged "$st"; then
-                    printf '%s%s %s%s%s %*s%s' "$C_REV" "$st" "$C_BOLD" "$display" "$C_BOLD_OFF" "$pad" '' "$C_RESET"
-                else
-                    printf '%s%s %s %*s%s' "$C_REV" "$st" "$display" "$pad" '' "$C_RESET"
-                fi
-            else
-                col=$(status_color "$st")
-                if ! is_unstaged "$st"; then
-                    printf '%s%s%s %s%s%s' "$col" "$st" "$C_RESET" "$C_BOLD" "$display" "$C_RESET"
-                else
-                    printf '%s%s%s %s' "$col" "$st" "$C_RESET" "$display"
-                fi
-                pad=$(( left_w - ${#display} - 3 ))
-                (( pad > 0 )) && printf '%*s' "$pad" ''
-            fi
+            out+="${view_col[row]}${st}${C_RESET} ${bold}${display}${C_RESET}${BLANKS:0:pad}"
         fi
     done
 
-    # left panel: bottom half = branch commits
+    # left panel, bottom half: branch commits
     local commits_row=$(( top_h + 2 ))
-    printf '%s%d;1H' "$CSI" "$commits_row" ; bar "$left_w" " Commits "
-
+    local ctitle=" Commits "
+    out+="${CSI}${commits_row};1H${T_HEADER_BG}${C_BOLD}${ctitle}${BLANKS:0:$(( left_w - ${#ctitle} ))}${C_RESET}"
     local bot_h=$(( list_h - top_h - 1 ))
-    local nc=${#commits_cache[@]}
-    for ((i=0; i<bot_h; i++)); do
-        printf '%s%d;1H' "$CSI" $(( commits_row + 1 + i ))
+    local nc=${#commits_hash[@]} ch cs smax clen
+    for (( i=0; i<bot_h; i++ )); do
+        out+="${CSI}$(( commits_row + 1 + i ));1H"
         if (( i >= nc )); then
-            printf '%*s' "$left_w" ''
+            out+="${BLANKS:0:left_w}"
             continue
         fi
-        display="${commits_cache[i]}"
-        maxlen=$(( left_w - 1 ))
-        (( ${#display} > maxlen )) && display="${display:0:maxlen}"
-        printf '%s%s%s' "$T_COMMIT" "$display" "$C_RESET"
-        pad=$(( left_w - ${#display} ))
-        (( pad > 0 )) && printf '%*s' "$pad" ''
+        ch="${commits_hash[i]:0:$(( left_w - 1 ))}"
+        smax=$(( left_w - 1 - ${#ch} - 1 ))
+        if (( smax > 0 )) && [[ -n "${commits_subj[i]}" ]]; then
+            cs=" ${commits_subj[i]:0:smax}"
+        else
+            cs=''
+        fi
+        clen=$(( ${#ch} + ${#cs} ))
+        out+="${commits_col[i]}${ch}${T_COMMIT}${cs}${C_RESET}${BLANKS:0:$(( left_w - clen ))}"
+    done
+
+    # vertical divider, placed absolutely so list text can never push it around
+    local divcol=$(( left_w + 1 ))
+    for (( i=2; i<=rows-1; i++ )); do
+        out+="${CSI}${i};${divcol}H${T_DIVIDER}│${C_RESET}"
     done
 
     # right panel: diff body
@@ -421,127 +599,180 @@ draw() {
     (( max_scroll < 0 )) && max_scroll=0
     (( scroll > max_scroll )) && scroll=$max_scroll
     (( scroll < 0 )) && scroll=0
+    PAGE=$(( right_h - 1 ))
+    (( PAGE < 1 )) && PAGE=1
 
-    local li line
-    for ((i=0; i<right_h; i++)); do
+    local li line col
+    for (( i=0; i<right_h; i++ )); do
         li=$(( scroll + i ))
-        printf '%s%d;%dH' "$CSI" $(( i + 2 )) "$right_col"
+        out+="${CSI}$(( i + 2 ));${right_col}H${CSI}K"
         if (( li >= total )); then
-            printf '%s~%s%sK' "$T_DIVIDER" "$C_RESET" "$CSI"
+            out+="${T_DIVIDER}~${C_RESET}"
             continue
         fi
         line="${diff_cache[li]}"
-        (( ${#line} > right_w )) && line="${line:0:right_w}"
-        colorize "$line"
-        printf '%sK' "$CSI"
+        line="${line//$TAB/    }"          # tabs would break the column math
+        line="${line//[[:cntrl:]]/}"       # so would CR and other control bytes
+        line="${line:0:right_w}"
+        case "${diff_kind[li]}" in
+            h) col="$T_DIFF_HDR" ;;
+            m) col="$T_DIFF_META" ;;
+            u) col="$T_DIFF_HUNK" ;;
+            a) col="$T_DIFF_ADD" ;;
+            d) col="$T_DIFF_DEL" ;;
+            l) col="${C_BOLD}${T_DIFF_HUNK}" ;;
+            *) col='' ;;
+        esac
+        out+="${col}${line}${C_RESET}"
     done
 
     # bottom status bar
-    printf '%s%d;1H' "$CSI" "$rows"
-    local nfiles=${#view_items[@]}
+    local footer style="${T_HEADER_BG}${C_BOLD}"
     if (( pending_discard )); then
-        local _vref_p="${view_refs[selected]:-$selected}"
-        local fname="${files[_vref_p]:-}" verb="Discard changes to"
-        [[ "${statuses[_vref_p]:-}" == '??' ]] && verb="Delete untracked file"   # rm: git can't bring it back
-        bar "$cols" "  $verb '$fname'?  y = confirm · any other key = cancel  " "$T_DIFF_DEL"
+        footer="  ${discard_prompt}  y = confirm · any other key = cancel "
+        style+="$T_DIFF_DEL"
+    elif [[ -n "$msg" ]]; then
+        footer="  ${msg} "
+        style+="$T_DIFF_DEL"
     else
-        local tmode="tree" ; (( ! tree_view )) && tmode="flat"
-        bar "$cols" " jk nav · SPACE stage · e edit · d discard · r refresh · T ${tmode} · g/G top/bot · JK diff · q quit · $((selected+1))/$nfiles "
+        local tmode="tree"
+        (( ! tree_view )) && tmode="flat"
+        footer=" jk nav · SPACE stage · e edit · d discard · r refresh · T ${tmode} · g/G top/bot · JK PgUp/PgDn diff · q quit · $(( selected + 1 ))/${nview} "
     fi
+    footer="${footer//[[:cntrl:]]/?}"
+    footer="${footer:0:cols}"
+    out+="${CSI}${rows};1H${style}${footer}${BLANKS:0:$(( cols - ${#footer} ))}${C_RESET}"
+
+    printf '%s' "$out"
 }
 
 # key handling
-# bash 3.2's `read -n` switches the tty to VMIN=1/VTIME=0 for its own reads, so
-# stty timeouts never apply, and `read -t` only takes whole seconds. so we read
-# an escape sequence byte by byte up to its final byte; terminals send the whole
-# sequence in one burst, so only a lone ESC waits out the 1s timeout. the timeout
-# on the first read also wakes the loop to repaint after a resize.
-# Sets the global `key`; fails on that 1s tick when no key was pressed.
+# Reads one key into $key without a subshell. Returns 1 when no key arrived
+# within POLL_T, which lets the main loop notice a pending resize.
+# After an ESC byte the rest of the sequence is read up to its final byte.
 read_key() {
-    key='' ; local c=''
-    IFS= read -rsn1 -t 1 key || return 1
-    if [[ "$key" == $'\e' ]]; then
-        IFS= read -rsn1 -t 1 c && key+="$c"
-        if [[ "$c" == '[' || "$c" == 'O' ]]; then
-            while IFS= read -rsn1 -t 1 c; do
-                key+="$c"
-                [[ "$c" == [0-9\;] ]] || break   # digits and ; are parameters, anything else ends it
-            done
-        fi
+    key=''
+    local c='' tail=''
+    IFS= read -rsn1 -t "$POLL_T" key || return 1
+    [[ "$key" == "$ESC" ]] || return 0
+    IFS= read -rsn1 -t "$ESC_T" c || return 0
+    key+="$c"
+    if [[ "$c" == '[' || "$c" == 'O' ]]; then
+        while IFS= read -rsn1 -t "$ESC_T" c; do
+            key+="$c"
+            [[ "$c" == [0-9\;] ]] || break
+            (( ${#key} >= 32 )) && break
+        done
     fi
+    if [[ "$key" == "${CSI}200~" ]]; then
+        # bracketed paste: swallow it so pasted text never runs as commands
+        while IFS= read -rsn1 -t 1 c; do
+            tail+="$c"
+            (( ${#tail} > 6 )) && tail="${tail: -6}"
+            [[ "$tail" == "${CSI}201~" ]] && break
+        done
+        key=''
+        return 1
+    fi
+    return 0
 }
 
-# main loop
+# startup
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "not inside a git repository" >&2
+    exit 1
+fi
+
+GIT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+cd "$GIT_ROOT" || { echo "cannot cd to repository root" >&2; exit 1; }
+
 refresh_files
 if (( ${#files[@]} == 0 )); then
-    echo "working tree is clean — nothing to show"
+    echo "working tree is clean, nothing to show"
     exit 0
 fi
+
+STTY_ORIG=$(stty -g)
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'RESIZED=1 ; REDRAW=1' WINCH      # full repaint on terminal resize
+
+enter_tui
 build_view
 refresh_commits
 
-trap cleanup EXIT
-trap 'exit 130' INT TERM       # a trap that returns would resume the loop, drawing on the main screen
-trap 'REDRAW=1' WINCH          # repainted on read_key's next 1s tick
-term_enter
-
+# main loop
 while :; do
     if (( REDRAW )); then REDRAW=0 ; draw ; fi
     read_key || continue
+    msg=''
+    nview=${#view_items[@]}
 
     if (( pending_discard )); then
-        case "$key" in
-            y|Y)             _vref_d="${view_refs[selected]:-$selected}"
-                             f="${files[_vref_d]}"
-                             st="${statuses[_vref_d]}"
-                             if [[ "$st" == '??' ]]; then
-                                 rm -f -- "$f"
-                             else
-                                 git restore --staged -- "$f" 2>/dev/null
-                                 git restore -- "$f" 2>/dev/null
-                             fi
-                             pending_discard=0
-                             reload || break ;;
-            *)               pending_discard=0 ;;
-        esac
+        pending_discard=0
+        if [[ "$key" == [yY] ]]; then
+            discard_file "${view_refs[selected]}"
+            reload || break
+        fi
     else
         case "$key" in
-            q|Q|$'\e')       break ;;
-            $'\e[A'|k)       (( selected > 0 ))                     && { ((selected--)); scroll=0; } ;;
-            $'\e[B'|j)       (( selected < ${#view_items[@]} - 1 )) && { ((selected++)); scroll=0; } ;;
-            g)               selected=0 ; scroll=0 ;;
-            G)               selected=$(( ${#view_items[@]} - 1 )) ; scroll=0 ;;
-            r|R)             refresh_commits   # only here: staging, discarding and editing never change commits
-                             reload || break
-                             scroll=0 ;;
-            t|T)             tree_view=$(( 1 - tree_view ))
-                             reload || break
-                             scroll=0 ;;
-            J|$'\e[6~')      ((scroll++)) ;;
-            K|$'\e[5~')      (( scroll > 0 )) && ((scroll--)) ;;
-            ' ')             _vref="${view_refs[selected]:-$selected}" ; _paths=() ; _do_stage=0
-                             if [[ "${view_types[selected]:-file}" == "folder" ]]; then
-                                 # direct children only: deeper folders are rows of their own
-                                 for (( _fi=0; _fi<${#files[@]}; _fi++ )); do
-                                     if [[ "${files[_fi]}" == "$_vref/"* && "${files[_fi]}" != "$_vref/"*"/"* ]]; then
-                                         _paths+=("${files[_fi]}")
-                                         is_unstaged "${statuses[_fi]}" && _do_stage=1
-                                     fi
-                                 done
-                             else
-                                 _paths=("${files[_vref]}")
-                                 is_unstaged "${statuses[_vref]}" && _do_stage=1
-                             fi
-                             if (( _do_stage )); then git add -- "${_paths[@]}" ; else git restore --staged -- "${_paths[@]}" ; fi
-                             reload || break ;;
-            e|E)             if [[ "${view_types[selected]:-file}" == "file" ]]; then
-                                 f="${files[${view_refs[selected]}]}"
-                                 cleanup
-                                 ${EDITOR:-vi} -- "$f"
-                                 term_enter
-                                 reload || break
-                             fi ;;
-            d|D)             [[ "${view_types[selected]:-file}" == "file" ]] && pending_discard=1 ;;
+            q|Q|"$ESC")           break ;;
+            "${CSI}A"|"${ESC}OA"|k)
+                                  (( selected > 0 )) && { selected=$(( selected - 1 )) ; scroll=0 ; } ;;
+            "${CSI}B"|"${ESC}OB"|j)
+                                  (( selected < nview - 1 )) && { selected=$(( selected + 1 )) ; scroll=0 ; } ;;
+            g|"${CSI}H"|"${CSI}1~")
+                                  selected=0 ; scroll=0 ;;
+            G|"${CSI}F"|"${CSI}4~")
+                                  selected=$(( nview - 1 )) ; scroll=0 ;;
+            r|R)                  refresh_commits
+                                  reload || break
+                                  scroll=0 ;;
+            t|T)                  remember_selection
+                                  tree_view=$(( 1 - tree_view ))
+                                  build_view
+                                  restore_selection
+                                  scroll=0 ;;
+            J)                    scroll=$(( scroll + 1 )) ;;
+            K)                    (( scroll > 0 )) && scroll=$(( scroll - 1 )) ;;
+            "${CSI}6~")           scroll=$(( scroll + PAGE )) ;;
+            "${CSI}5~")           scroll=$(( scroll - PAGE ))
+                                  (( scroll < 0 )) && scroll=0 ;;
+            ' ')                  toggle_stage
+                                  reload || break ;;
+            e|E)                  if (( nview > 0 )) && [[ "${view_types[selected]}" == file ]]; then
+                                      f="${files[${view_refs[selected]}]}"
+                                      if [[ "$f" == */ ]]; then
+                                          msg="cannot edit a directory"
+                                      else
+                                          leave_tui
+                                          ed=$(git var GIT_EDITOR 2>/dev/null) || ed=''
+                                          [[ -z "$ed" ]] && ed="${VISUAL:-${EDITOR:-vi}}"
+                                          # same way git itself launches the editor
+                                          sh -c "$ed \"\$@\"" gitpeek "./$f"
+                                          enter_tui
+                                          refresh_commits
+                                          reload || break
+                                      fi
+                                  fi ;;
+            d|D)                  if (( nview > 0 )) && [[ "${view_types[selected]}" == file ]]; then
+                                      i="${view_refs[selected]}"
+                                      if [[ "${files[i]}" == */ ]]; then
+                                          msg="will not delete a directory, remove it by hand"
+                                      else
+                                          case "${statuses[i]}" in
+                                              *U*|AA|DD)  msg="unmerged file: resolve the conflict first" ;;
+                                              \?\?|A*|C*) discard_prompt="DELETE new file '${files[i]}'?"
+                                                          pending_discard=1 ;;
+                                              R*)         discard_prompt="Undo rename and discard changes to '${files[i]}'?"
+                                                          pending_discard=1 ;;
+                                              *)          discard_prompt="Discard changes to '${files[i]}'?"
+                                                          pending_discard=1 ;;
+                                          esac
+                                      fi
+                                  fi ;;
         esac
     fi
     REDRAW=1
