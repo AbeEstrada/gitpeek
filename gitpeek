@@ -170,7 +170,10 @@ unstage_paths() {
 }
 
 refresh_files() {
+    local LC_ALL=C
     files=() ; statuses=() ; origs=() ; fdir=() ; fname=()
+    local -a t_files t_st t_orig u_files
+    t_files=() ; t_st=() ; t_orig=() ; u_files=()
     local entry st path orig p
     while IFS= read -r -d '' entry; do
         st="${entry:0:2}" ; path="${entry:3}" ; orig=''
@@ -179,11 +182,28 @@ refresh_files() {
             IFS= read -r -d '' orig
         fi
         [[ -z "$path" ]] && continue
+        if [[ "$st" == '??' ]]; then
+            u_files+=("$path")
+        else
+            t_files+=("$path") ; t_st+=("$st") ; t_orig+=("$orig")
+        fi
+    done < <(git status --porcelain -z --untracked-files=all 2>/dev/null)
+    # git emits tracked entries sorted, then untracked entries sorted;
+    # merge both runs by path so staging/unstaging keeps every row in place.
+    local ti=0 ui=0 tn=${#t_files[@]} un=${#u_files[@]}
+    while (( ti < tn || ui < un )); do
+        if (( ui >= un )) || { (( ti < tn )) && [[ "${t_files[ti]}" < "${u_files[ui]}" ]]; }; then
+            path="${t_files[ti]}" ; st="${t_st[ti]}" ; orig="${t_orig[ti]}"
+            ti=$(( ti + 1 ))
+        else
+            path="${u_files[ui]}" ; st='??' ; orig=''
+            ui=$(( ui + 1 ))
+        fi
         statuses+=("$st") ; files+=("$path") ; origs+=("$orig")
         p="${path%/}"
         if [[ "$p" == */* ]]; then fdir+=("${p%/*}") ; else fdir+=("") ; fi
         if [[ "$path" == */ ]]; then fname+=("${p##*/}/") ; else fname+=("${p##*/}") ; fi
-    done < <(git status --porcelain -z --untracked-files=all 2>/dev/null)
+    done
     diff_cache_for=-1
 }
 
