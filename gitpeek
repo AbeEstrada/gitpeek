@@ -108,6 +108,7 @@ view_types=()   # "file" or "folder"
 view_refs=()    # index into files[] or the directory name
 view_st=()      # status text per row
 view_col=()     # status color per row
+view_ncol=()    # filename color per row (staged files)
 view_bold=()    # 1 = show the name in bold
 key=''
 msg=''
@@ -209,7 +210,7 @@ refresh_files() {
 
 # Append one file row to the view. $1 = index into files[], $2 = text to show.
 add_file_row() {
-    local st="${statuses[$1]}" x col
+    local st="${statuses[$1]}" x col ncol=''
     x="${st:0:1}"
     case "$st" in
         \?\?) col="$T_UNTRACKED" ;;
@@ -220,8 +221,14 @@ add_file_row() {
         *R*)  col="$T_RENAMED"   ;;
         *)    col="$T_OTHER"     ;;
     esac
+    case "$x" in
+        M) ncol="$T_MODIFIED" ;;
+        A) ncol="$T_ADDED"    ;;
+        D) ncol="$T_DELETED"  ;;
+        R) ncol="$T_RENAMED"  ;;
+    esac
     view_items+=("${2//[[:cntrl:]]/?}") ; view_types+=("file") ; view_refs+=("$1")
-    view_st+=("$st") ; view_col+=("$col")
+    view_st+=("$st") ; view_col+=("$col") ; view_ncol+=("$ncol")
     if [[ "$x" != ' ' && "$x" != '?' ]]; then view_bold+=(1) ; else view_bold+=(0) ; fi
 }
 
@@ -230,7 +237,7 @@ add_file_row() {
 # tree_view=0: flat list mirroring files[] directly.
 build_view() {
     view_items=() ; view_types=() ; view_refs=()
-    view_st=() ; view_col=() ; view_bold=()
+    view_st=() ; view_col=() ; view_ncol=() ; view_bold=()
     diff_cache_for=-1
     local n=${#files[@]} i j dir slot hs hu x y
     if (( ! tree_view )); then
@@ -252,7 +259,7 @@ build_view() {
         dir="${fdir[i]}"
         slot=${#view_items[@]}
         view_items+=("▼ ${dir//[[:cntrl:]]/?}/") ; view_types+=("folder") ; view_refs+=("$dir")
-        view_st+=("  ") ; view_col+=("$T_MODIFIED") ; view_bold+=(1)
+        view_st+=("  ") ; view_col+=("$T_MODIFIED") ; view_ncol+=("") ; view_bold+=(1)
         hs=0 ; hu=0
         for (( j=i; j<n; j++ )); do
             [[ -n "${placed[j]:-}" || "${fdir[j]}" != "$dir" ]] && continue
@@ -576,9 +583,9 @@ draw() {
         bold=''
         (( view_bold[row] )) && bold="$C_BOLD"
         if (( row == selected )); then
-            out+="${C_REV}${st} ${bold}${display}${C_BOLD_OFF}${BLANKS:0:pad}${C_RESET}"
+            out+="${C_REV}${view_ncol[row]}${st} ${bold}${display}${C_BOLD_OFF}${BLANKS:0:pad}${C_RESET}"
         else
-            out+="${view_col[row]}${st}${C_RESET} ${bold}${display}${C_RESET}${BLANKS:0:pad}"
+            out+="${view_col[row]}${st}${C_RESET} ${bold}${view_ncol[row]}${display}${C_RESET}${BLANKS:0:pad}"
         fi
     done
 
