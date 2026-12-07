@@ -124,13 +124,13 @@ BLANKS=''
 
 # terminal setup and teardown
 leave_tui() {
-    printf '%s?2004l%s?7h%s?25h%s?1049l' "$CSI" "$CSI" "$CSI" "$CSI"
+    printf '%s?1006l%s?1000l%s?2004l%s?7h%s?25h%s?1049l' "$CSI" "$CSI" "$CSI" "$CSI" "$CSI" "$CSI"
     [[ -n "$STTY_ORIG" ]] && stty "$STTY_ORIG" 2>/dev/null
 }
 enter_tui() {
     stty -echo -icanon min 1 time 0
-    # alternate screen, hide cursor, no autowrap, bracketed paste
-    printf '%s?1049h%s?25l%s?7l%s?2004h' "$CSI" "$CSI" "$CSI" "$CSI"
+    # alternate screen, hide cursor, no autowrap, bracketed paste, SGR mouse
+    printf '%s?1049h%s?25l%s?7l%s?2004h%s?1000h%s?1006h' "$CSI" "$CSI" "$CSI" "$CSI" "$CSI" "$CSI"
     RESIZED=1 ; REDRAW=1
 }
 cleanup() {
@@ -687,7 +687,7 @@ read_key() {
     if [[ "$c" == '[' || "$c" == 'O' ]]; then
         while IFS= read -rsn1 -t "$ESC_T" c; do
             key+="$c"
-            [[ "$c" == [0-9\;] ]] || break
+            [[ "$c" == [0-9\;\<] ]] || break
             (( ${#key} >= 32 )) && break
         done
     fi
@@ -698,6 +698,27 @@ read_key() {
             (( ${#tail} > 6 )) && tail="${tail: -6}"
             [[ "$tail" == "${CSI}201~" ]] && break
         done
+        key=''
+        return 1
+    fi
+    if [[ "$key" == "${CSI}<"* ]]; then
+        case "$key" in
+            "${CSI}<64;"*M) key='SCROLL_UP' ; return 0 ;;
+            "${CSI}<65;"*M) key='SCROLL_DOWN' ; return 0 ;;
+        esac
+        key=''
+        return 1
+    fi
+    if [[ "$key" == "${CSI}M" ]]; then
+        # legacy X10 mouse fallback: consume the 3 trailing bytes
+        local cb='' cx='' cy=''
+        LC_ALL=C IFS= read -rsn1 -t "$ESC_T" cb
+        LC_ALL=C IFS= read -rsn1 -t "$ESC_T" cx
+        LC_ALL=C IFS= read -rsn1 -t "$ESC_T" cy
+        case "$cb" in
+            '`') key='SCROLL_UP' ; return 0 ;;
+            a)   key='SCROLL_DOWN' ; return 0 ;;
+        esac
         key=''
         return 1
     fi
@@ -764,6 +785,9 @@ while :; do
                                   scroll=0 ;;
             J)                    scroll=$(( scroll + 1 )) ;;
             K)                    (( scroll > 0 )) && scroll=$(( scroll - 1 )) ;;
+            SCROLL_DOWN)          scroll=$(( scroll + 3 )) ;;
+            SCROLL_UP)            scroll=$(( scroll - 3 ))
+                                  (( scroll < 0 )) && scroll=0 ;;
             "${CSI}6~")           scroll=$(( scroll + PAGE )) ;;
             "${CSI}5~")           scroll=$(( scroll - PAGE ))
                                   (( scroll < 0 )) && scroll=0 ;;
