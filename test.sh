@@ -44,10 +44,16 @@ echo four >> mod ; git add mod ; echo five >> mod
 bad=0 ; n=0
 while IFS=$'\t' read -r -d '' num _ text path; do
     n=$(( n + 1 ))
-    [[ "$("$G" _preview "$path" | sed -n "${num}p" | plain | tr '\t' ' ')" == "$(plain <<< "$text")" ]] || bad=$(( bad + 1 ))
+    [[ "$("$G" _preview "$path" | sed -n "${num}p" | plain | sed 's/^ *[0-9]* │ //' | tr '\t' ' ')" == "$(plain <<< "$text")" ]] || bad=$(( bad + 1 ))
 done < <("$G" _lines)
 is "lines: numbers match the preview" "$(( n > 10 )) $bad" '1 0'
 is "preview: staged and unstaged parts" "$("$G" _preview mod | grep -c '^===')" 2
+seq 1 20 > nums ; echo '-- x' >> nums ; git add nums ; git commit -qm nums nums
+sed -e '2s/.*/two/' -e '/^-- x/d' nums > nums2 ; printf 'end' >> nums2 ; mv nums2 nums
+is "preview: file line numbers" "$("$G" _preview nums | plain | grep -E '│ [-+]|^@@|^\\' | tr '\n' '|')" \
+    '@@ -1,5 +1,5 @@|    2 │ -2|    2 │ +two|@@ -18,4 +18,4 @@|   21 │ --- x|   21 │ +end|\ No newline at end of file|'
+is "commit: file line numbers" "$("$G" _show HEAD | plain | grep -c '^   21 │ +-- x')" 1
+git checkout -q nums
 is "preview: unchanged file" "$("$G" _preview nope)" 'no longer changed: nope'
 
 printf n | "$G" _discard '[id].tsx' >/dev/null

@@ -60,6 +60,7 @@ if (( TRUECOLOR )); then
     T_DIFF_ADD="$(hex_fg "$HEX_GREEN")"
     T_DIFF_DEL="$(hex_fg "$HEX_RED")"
     T_COMMIT="$(hex_fg "$HEX_COMMIT")"
+    T_LINENO="$(hex_fg "$HEX_GREY")"
     GIT_C+=(-c "color.diff.new=$HEX_GREEN" -c "color.diff.old=$HEX_RED"
             -c "color.diff.frag=$HEX_CYAN" -c "color.diff.meta=$HEX_BLUE")
     FZF+=(--color "bg+:$HEX_BG_BLUE,border:$HEX_GREY,label:$HEX_COMMIT")
@@ -73,6 +74,7 @@ else
     T_DIFF_ADD="$C_GREEN"
     T_DIFF_DEL="$C_RED"
     T_COMMIT="$C_WHITE"
+    T_LINENO="${CSI}90m"
 fi
 
 HINTS=' SPACE stage · TAB mark · / filter · s search diffs · c commits · b branch · e edit · d discard · r refresh · JK scroll · q quit '
@@ -279,10 +281,33 @@ get_diff() {
     fi
 }
 
+# Put file line numbers in front of a colored diff: the old number on removed
+# lines, the new one on the rest. Never adds or drops a line, see list_lines.
+# The gutter is 8 columns wide so tabs (tabstop 4) keep their width.
+# shortcut: merge diffs (@@@) get no numbers, parse their extra columns if missed
+number_lines() {
+    LC_ALL=C awk -v col="$T_LINENO" -v reset="$C_RESET" '
+        { text = $0 ; sub(/^(\033\[[0-9;]*m)+/, "", text) ; sign = substr(text, 1, 1) }
+        # the counts in the hunk header tell where it ends: "--- x" can be a removed line
+        (old_left > 0 || new_left > 0) && sign != "\\" {
+            num = (sign == "-") ? old : new
+            if (sign != "+") { old++ ; old_left-- }
+            if (sign != "-") { new++ ; new_left-- }
+            printf "%s%5d │ %s%s\n", col, num, reset, $0
+            next
+        }
+        text ~ /^@@ / {
+            split(text, part, " ")
+            old_left = (split(part[2], range, ",") > 1) ? range[2] : 1 ; old = -range[1]
+            new_left = (split(part[3], range, ",") > 1) ? range[2] : 1 ; new = range[1] + 0
+        }
+        { print }'
+}
+
 preview() {
     refresh_files
     find_file "$1" || { printf '%s\n' "$msg" ; return ; }
-    get_diff "$idx" always | LC_ALL=C grep -a '' || echo "(no textual changes)"
+    get_diff "$idx" always | number_lines | LC_ALL=C grep -a '' || echo "(no textual changes)"
 }
 
 # Same row format as list_files, one row per added or removed line.
@@ -522,6 +547,6 @@ case "${1:-}" in
     _commits) commits_screen ;;
     _branches) branches_screen ;;
     _switch)  switch_branch "$2" ;;
-    _show)    "${GIT_C[@]}" show --color=always --no-ext-diff --stat -p "$2" ;;
+    _show)    "${GIT_C[@]}" show --color=always --no-ext-diff --stat -p "$2" | number_lines ;;
     *)        main ;;
 esac
