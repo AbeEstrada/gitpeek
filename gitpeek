@@ -75,7 +75,7 @@ else
     T_COMMIT="$C_WHITE"
 fi
 
-HINTS=' SPACE stage · TAB mark · / filter · s search diffs · c commits · e edit · d discard · r refresh · JK scroll · q quit '
+HINTS=' SPACE stage · TAB mark · / filter · s search diffs · c commits · b branch · e edit · d discard · r refresh · JK scroll · q quit '
 
 # state
 files=()        # path of every changed entry
@@ -367,6 +367,13 @@ discard_file() {
     esac
 }
 
+# Show $msg until a key is pressed.
+show_msg() {
+    local key
+    printf '\n\n  %s\n\n  press any key ' "$T_DIFF_DEL${msg//[[:cntrl:]]/?}$C_RESET"
+    IFS= read -rsn1 key
+}
+
 # Runs on the full terminal, outside the fzf screen.
 confirm_discard() {
     local f="${1//[[:cntrl:]]/?}" prompt='' key=''
@@ -389,9 +396,14 @@ confirm_discard() {
         IFS= read -rsn1 key
         [[ "$key" == [yY] ]] && discard_file "$idx"
     fi
-    [[ -z "$msg" ]] && return
-    printf '\n\n  %s\n\n  press any key ' "$T_DIFF_DEL${msg//[[:cntrl:]]/?}$C_RESET"
-    IFS= read -rsn1 key
+    [[ -z "$msg" ]] || show_msg
+}
+
+# Plain switch: local changes come along, git refuses when they would be overwritten.
+switch_branch() {
+    run_git switch -q "$1" && return
+    printf '%s2J%sH' "$CSI" "$CSI"
+    show_msg
 }
 
 edit_file() {
@@ -406,7 +418,7 @@ edit_file() {
 
 # $1 = path to start on, $2 = diff line to open it at (both optional)
 files_screen() {
-    local pos=1 rc keys='j,k,g,G,J,K,e,E,d,D,r,R,s,c,q,Q,space,/'
+    local pos=1 rc keys='j,k,g,G,J,K,e,E,d,D,r,R,s,c,b,q,Q,space,/'
     export JUMP_PATH="${1:-}" JUMP_LINE="${2:-0}"
     find_file "$JUMP_PATH" && pos=$(( idx + 1 ))
     # letters are commands while the input is hidden, "/" shows it
@@ -426,6 +438,7 @@ files_screen() {
         --bind 'r,R:transform-header("$GITPEEK" _header)+reload-sync("$GITPEEK" _list)' \
         --bind 's:become("$GITPEEK" _search {s4..})' \
         --bind 'c:execute("$GITPEEK" _commits)' \
+        --bind 'b:execute("$GITPEEK" _branches)+transform-header("$GITPEEK" _header)+reload-sync("$GITPEEK" _list)' \
         --bind 'q,Q:abort' \
         --bind "/:show-input+unbind($keys)" \
         --bind "enter:hide-input+rebind($keys)" \
@@ -457,6 +470,17 @@ commits_screen() {
         --preview '"$GITPEEK" _show {1}' \
         --preview-window 'right,60%,border-left' \
         --bind 'enter:ignore'
+}
+
+branches_screen() {
+    # lstrip=2 and refs/heads/ keep a tag of the same name out of the way
+    git for-each-ref --sort=-committerdate \
+        --format='%(refname:lstrip=2)%09%(HEAD) %(refname:lstrip=2)' refs/heads |
+        "${FZF[@]}" --prompt 'switch branch> ' --with-nth 2 \
+        --border-label ' ENTER switch · PgUp/PgDn scroll · ESC back ' \
+        --preview 'git log --oneline --color=always -n 50 refs/heads/{1} --' \
+        --preview-window 'right,60%,border-left' \
+        --bind 'enter:become("$GITPEEK" _switch {1})'
 }
 
 main() {
@@ -496,6 +520,8 @@ case "${1:-}" in
     _search)  refresh_files ; search_screen "${2:-}" ;;
     _lines)   refresh_files ; list_lines ;;
     _commits) commits_screen ;;
+    _branches) branches_screen ;;
+    _switch)  switch_branch "$2" ;;
     _show)    "${GIT_C[@]}" show --color=always --no-ext-diff --stat -p "$2" ;;
     *)        main ;;
 esac

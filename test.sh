@@ -59,9 +59,18 @@ is "discard: rename" "$(ls old new 2>/dev/null)" old
 printf y | "$G" _discard "$(printf 'z\ttab')" >/dev/null
 is "discard: new file" "$(ls | grep -c tab)" 0
 
+main=$(git symbolic-ref --short HEAD)
 git checkout -qf . ; git reset -q --hard ; git checkout -qb other ; echo o > mod ; git commit -qam o
 git checkout -q - ; echo m > mod ; git commit -qam m ; git merge -q other >/dev/null 2>&1
 is "discard: refuses an unmerged file" "$(printf y | "$G" _discard mod | grep -c 'resolve the conflict') $(rows)" '1 UU mod|'
+
+branch() { git symbolic-ref --short HEAD ; }
+is "switch: refused during a merge" "$(printf x | "$G" _switch other | grep -c 'press any key') $(branch)" "1 $main"
+git reset -q --hard ; echo keep > i.tsx
+"$G" _switch other </dev/null
+is "switch: local changes come along" "$(branch) $(cat i.tsx)" 'other keep'
+echo dirty > mod
+is "switch: refuses to overwrite changes" "$(printf x | "$G" _switch "$main" | grep -c 'would be overwritten') $(branch) $(cat mod)" '1 other dirty'
 
 git init -q "$T/b" && cd "$T/b" || exit 1
 echo x > f

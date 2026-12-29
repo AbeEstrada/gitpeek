@@ -17,6 +17,7 @@ Requirements:
 | `Space` | stage or unstage the marked files, or the current one |
 | `s` | search inside all diffs, `Enter` opens the file at that line |
 | `c` | browse commits |
+| `b` | switch to another local branch, uncommitted changes come along |
 | `e` | edit |
 | `d` | discard the current file, after a y/n prompt |
 | `r` | refresh |
